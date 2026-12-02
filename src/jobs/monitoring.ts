@@ -75,6 +75,10 @@ export class SettledJobMonitor {
       const job = this.#store.get(original.id);
       if (!job || job.monitoringGeneration !== original.monitoringGeneration || job.monitoringSettledAt === null || job.state !== 'idle') continue;
       if (observation && observation.at > (job.monitoringCheckedAt ?? -Infinity)) {
+        if (observation.thread.projectId !== undefined && observation.thread.projectId !== job.t3ProjectId) {
+          this.#store.noteProjectConflict(job.id);
+          continue;
+        }
         if (unchanged(job, observation.thread)) {
           if (observation.thread.projectId !== undefined) this.#store.confirmMonitoring(job, observation.at);
           else if (fallback) {

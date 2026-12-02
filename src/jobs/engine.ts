@@ -629,8 +629,7 @@ export class JobEngine {
       }
       const thread = { threadId: launched.threadId, threadTitle: job.title, lastRunId: launched.runId, threadLink: threadLinkTarget(launched.link) };
       if (launched.projectId !== plan.projectId) {
-        store.update(job.id, thread);
-        store.noteProjectConflict(job.id);
+        store.noteProjectConflict(job.id, thread);
         return true;
       }
       await this.#attach(job.id, thread, 'launched', null);

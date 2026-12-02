@@ -438,24 +438,41 @@ export class JobService {
     const reader = projectReader(this.#registry.client(job.hostId), job.t3ProjectId);
     return { readThread: async (input) => {
       if (this.store.hasProjectConflict(job.id)) throw new ThreadIdentityError();
-      try { return await reader.readThread(input); }
+      try {
+        const read = await reader.readThread(input);
+        if (this.store.hasProjectConflict(job.id)) throw new ThreadIdentityError();
+        return read;
+      }
       catch (error) {
-        if (error instanceof ThreadIdentityError) this.store.noteProjectConflict(job.id);
+        if (error instanceof ThreadIdentityError) {
+          try { this.store.noteProjectConflict(job.id); }
+          catch (cause) { throw new ThreadIdentityError({ cause }); }
+        }
         throw error;
       }
     } };
   }
 
+  #currentJob(job: Job, states: readonly JobState[]): Job {
+    const current = this.store.require(job.id);
+    if (this.store.hasProjectConflict(job.id)) throw new ThreadIdentityError();
+    if (!states.includes(current.state) || current.hostId !== job.hostId || current.threadId !== job.threadId ||
+        current.t3ProjectId !== job.t3ProjectId) {
+      throw new GatewayError('job_state_conflict', 'The job changed while its thread was being checked. Nothing was sent. Read its status and try again.');
+    }
+    return current;
+  }
+
   /** Every resume confirms the pinned project; imports also recheck lineage and runtime ceilings. */
-  async #validateResume(job: Job): Promise<void> {
-    if (job.threadId === null) return;
+  async #validateResume(job: Job): Promise<Job> {
+    if (job.threadId === null) throw new GatewayError('job_state_conflict', 'This job has no thread to resume.');
     const host = this.#config.hosts.find((candidate) => candidate.id === job.hostId);
     if (!host) throw new GatewayError('not_found', 'The thread host is no longer configured.');
     // State only, messages view; no history is needed to validate the resume policy.
     const { thread } = await this.#identityReader(job).readThread({
       threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
     });
-    if (job.origin !== 'adopted') return;
+    if (job.origin !== 'adopted') return this.#currentJob(job, ['running', 'needs_input', 'idle']);
     await this.#requireExternalEligibility(job.hostId, thread);
     if (thread.threadId !== job.threadId || thread.projectId !== job.t3ProjectId) {
       throw new GatewayError('job_state_conflict', 'The imported thread changed project or is no longer a resumable thread. Check it in T3.');
@@ -470,9 +487,8 @@ export class JobService {
     if (!mode || !runtimeModeAllowed(mode, host.access) || RUNTIME_MODES.indexOf(mode) > RUNTIME_MODES.indexOf(ceiling)) {
       throw new GatewayError('job_state_conflict', 'The imported thread runtime mode is unknown or exceeds its current project/host ceiling. Nothing was sent. Review it in T3.');
     }
-    if (isTerminal(this.store.require(job.id).state)) {
-      throw new GatewayError('job_state_conflict', 'The adopted job was released while its resume was being checked. Nothing was sent.');
-    }
+    await this.#identityReader(job).readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+    return this.#currentJob(job, ['running', 'needs_input', 'idle']);
   }
 
   /**
@@ -856,16 +872,36 @@ export class JobService {
         // A host that cannot answer leaves settlement unknown; ledger status remains available.
       }
     }
-    const pendingRequests = await Promise.all(
-      job.pendingRequestIds.map(async (requestId, index): Promise<QuestionRequest> => {
-        if (pendingRequestId !== undefined ? requestId !== pendingRequestId : index >= MAX_QUESTION_READS) {
-          return { requestId, questions: null, questionsUnavailable: 'read_limit' };
-        }
-        if (job.threadId === null || !identityConfirmed) return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
-        return this.#questions(job.hostId, job.threadId, requestId);
-      }),
-    );
-    if (pendingRequests.some((request) => request.questions !== null)) {
+    let pendingRequests: QuestionRequest[];
+    try {
+      pendingRequests = await Promise.all(
+        job.pendingRequestIds.map(async (requestId, index): Promise<QuestionRequest> => {
+          if (pendingRequestId !== undefined ? requestId !== pendingRequestId : index >= MAX_QUESTION_READS) {
+            return { requestId, questions: null, questionsUnavailable: 'read_limit' };
+          }
+          if (job.threadId === null || !identityConfirmed) return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
+          try {
+            await this.#identityReader(job).readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+            const current = this.store.require(jobId);
+            if (isTerminal(current.state) || !current.pendingRequestIds.includes(requestId)) {
+              return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
+            }
+            return await this.#questions(job, requestId);
+          } catch (error) {
+            if (error instanceof ThreadIdentityError) throw error;
+            return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
+          }
+        }),
+      );
+    } catch (error) {
+      if (!(error instanceof ThreadIdentityError)) throw error;
+      if (this.projectAccess(caller) !== undefined) projectDenied();
+      job = this.store.require(jobId);
+      identityConfirmed = false;
+      settlement = { settled: null, settledAt: null };
+      pendingRequests = [];
+    }
+    if (identityConfirmed && job.threadId !== null && job.pendingRequestIds.length > 0) {
       try {
         await this.#identityReader(job).readThread({
           threadId: job.threadId!, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
@@ -874,11 +910,14 @@ export class JobService {
         if (error instanceof ThreadIdentityError) {
           if (this.projectAccess(caller) !== undefined) projectDenied();
           job = this.store.require(jobId);
+          pendingRequests.length = 0;
         }
         settlement = { settled: null, settledAt: null };
         for (const request of pendingRequests) { request.questions = null; request.questionsUnavailable = 'temporarily_unreadable'; }
       }
     }
+    job = this.#jobFor(caller, jobId, 'read');
+    pendingRequests = isTerminal(job.state) ? [] : pendingRequests.filter((request) => job.pendingRequestIds.includes(request.requestId));
     return {
       job,
       ...settlement,
@@ -896,9 +935,10 @@ export class JobService {
     return { job, page: await readWorkerMessages(this.#identityReader(job), job.threadId, job.readPosition, query) };
   }
 
-  async #questions(hostId: string, threadId: string, requestId: string): Promise<QuestionRequest> {
+  async #questions(job: Job, requestId: string): Promise<QuestionRequest> {
+    const { hostId, threadId } = job;
     try {
-      const request = await this.#registry.client(hostId).readPendingRequest(threadId, requestId, { timeoutMs: QUESTION_READ_TIMEOUT_MS });
+      const request = await this.#registry.client(hostId).readPendingRequest(threadId!, requestId, { timeoutMs: QUESTION_READ_TIMEOUT_MS });
       if (request.questions === null) return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
       const questions = request.questions.map((question) => ({
         id: question.id,
@@ -1216,7 +1256,7 @@ export class JobService {
       // hold a copy, and claimed only at the durable send boundary.
       releaseStaged = this.#reserveStaged(caller, items);
       ({ attachments, stagedIds } = this.#resolveAttachments(caller, items));
-      await this.#validateResume(job);
+      job = await this.#validateResume(job);
     } catch (error) {
       releaseStaged();
       if (!key) this.store.releaseIdempotencyKey(caller.clientId, 'work_continue', input.requestId);
@@ -1361,14 +1401,16 @@ export class JobService {
 
   /** Answer one of the job's pending questions. Only requests T3 lists for the job's own thread are accepted. */
   async respond(caller: Caller, input: RespondInput): Promise<Job> {
-    const job = this.#jobFor(caller, input.jobId, 'operate');
+    let job = this.#jobFor(caller, input.jobId, 'operate');
     this.#auditThread(caller, job, 'respond');
     if (job.threadId === null || isTerminal(job.state)) {
       throw new GatewayError('job_state_conflict', `Job ${job.id} is ${job.state}; it has no question to answer.`);
     }
-    await this.#validateResume(job);
+    job = await this.#validateResume(job);
     const client = this.#registry.client(job.hostId);
-    const pending = await client.listPendingRequests(job.threadId);
+    const threadId = job.threadId!;
+    const pending = await client.listPendingRequests(threadId);
+    job = await this.#validateResume(job);
     if (!pending.includes(input.requestId)) {
       const hint =
         pending.length > 0
@@ -1378,35 +1420,23 @@ export class JobService {
             : 'The job has no pending questions.';
       throw new GatewayError('not_found', `That request is not pending on job ${job.id}. ${hint}`);
     }
-    if (job.origin === 'adopted' && isTerminal(this.store.require(job.id).state)) {
-      throw new GatewayError('job_state_conflict', 'The adopted job was released while its question was being checked. Nothing was sent.');
-    }
     // An answer starts the worker again: an idle root job takes its folder back first (see continue).
     const attempt = job.state === 'idle' ? this.store.reserveRoot(job.id, `respond:${input.requestId}`) : ({ kind: 'not_needed' } as const);
     if (attempt.kind === 'busy') throw rootBusy(job);
     const endResume = this.store.beginMonitoringResume(job.id);
+    const expected = this.store.require(job.id);
     try {
       try {
-        await client.respondToPendingRequest(job.threadId, input.requestId, input.answers);
+        await client.respondToPendingRequest(threadId, input.requestId, input.answers);
       } catch (error) {
         if (attempt.kind === 'held' && (error instanceof T3ToolError || (error instanceof T3TransportError && error.delivery === 'not_delivered'))) {
           this.store.abandonResume(job.id, attempt.token);
         }
         throw error;
       }
-      const remaining = pending.filter((id) => id !== input.requestId);
-      this.store.appendEvent(job.id, 'input_answered', job.state, { requestId: input.requestId });
-      const moved =
-        remaining.length === 0 &&
-        this.store.transition(job.id, { from: attempt.kind === 'held' ? ['needs_input', 'idle'] : ['needs_input'], to: 'running', changes: { pendingRequestIds: remaining }, detail: { reason: 'input_answered' } });
-      if (!moved) {
-        const waiting = attempt.kind === 'held' && remaining.length > 0 && this.store.transition(job.id, {
-          from: ['idle'], to: 'needs_input', changes: { pendingRequestIds: remaining }, detail: { reason: 'question' },
-        });
-        if (!waiting) this.store.update(job.id, { pendingRequestIds: remaining });
-      }
-      if (attempt.kind === 'held') this.store.settleResume(job.id, attempt.token);
-      return this.store.require(job.id);
+      // The answer response has no project field. Reconfirm before recording any completion.
+      await this.#identityReader(job).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      return this.store.recordAnswer(expected, input.requestId, pending, attempt.kind === 'held' ? attempt.token : undefined);
     } finally { endResume(); this.wake(); }
   }
 
@@ -1437,6 +1467,7 @@ export class JobService {
       const client = this.#registry.client(job.hostId);
       // The interrupt's retry key names the run it stops, so learn which run is active first.
       const { thread } = await this.#identityReader(job).readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      this.#currentJob(job, OPEN_STATES);
       const result = await client.interruptThread({
         threadId: job.threadId,
         clientRequestId: cancelRequestId(job.id, thread.activeRunId ?? thread.latestRunId),
@@ -1444,7 +1475,7 @@ export class JobService {
       });
       status = result.status;
     } catch (error) {
-      if (error instanceof T3ToolError || error instanceof ThreadIdentityError) throw error;
+      if (!(error instanceof T3TransportError)) throw error;
       this.#logger.warn('jobs.interrupt_deferred', { jobId: job.id, errorCode: describeError(error).code });
       const requested = this.store.transition(job.id, request) ?? this.store.require(job.id);
       return { job: requested, outcome: requested.state === 'cancel_requested' ? 'cancel_requested' : 'already_finished', delivered: false };
@@ -1475,12 +1506,21 @@ export class JobService {
     let status: string;
     try {
       const { thread } = await this.#identityReader(job).readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      this.#currentJob(job, OPEN_STATES);
       if (thread.activeRunId === null && !isActiveStatus(thread.status)) {
         // T3 may keep a question listed after its turn was interrupted; only an answer clears it.
         const pendingQuestionIds = await client.listPendingRequests(job.threadId);
+        const { thread: latest } = await this.#identityReader(job).readThread({
+          threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
+        });
+        this.#currentJob(job, OPEN_STATES);
+        if (latest.activeRunId !== null || isActiveStatus(latest.status)) {
+          throw new GatewayError('job_state_conflict', 'The thread started another turn while its pending requests were checked. Repeat work_cancel.');
+        }
         this.wake();
         return { job: this.store.require(job.id), outcome: 'not_running', delivered: true, pendingQuestionIds };
       }
+      this.#currentJob(job, OPEN_STATES);
       const result = await client.interruptThread({
         threadId: job.threadId,
         clientRequestId: cancelRequestId(job.id, thread.activeRunId ?? thread.latestRunId),

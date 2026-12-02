@@ -231,3 +231,249 @@ for (const state of ['running', 'needs_input', 'cancel_requested'] as const) {
     assert.ok(!h.gw.logs.some((line) => line.includes('jobs.watch_failed')));
   });
 }
+
+for (const failure of ['event', 'reservation'] as const) {
+  test(`conflicting launch persistence rolls back binding, state, history and reservation together on ${failure} failure`, async (t) => {
+    const h = await startJobHarness(t, { pilot: { workspaceMode: 'scratch' } });
+    h.fake.scratchProjectId = 'project-2';
+    const jobId = (await startJob(h.agent)).jobId;
+    h.fake.holdResponses.add('t3_thread_launch');
+    const tick = h.tick();
+    await h.fake.whenHeld('t3_thread_launch');
+    const { db, jobs } = h.gw.services;
+    db.prepare(`UPDATE jobs SET workspace_root_key = 'synthetic-root', workspace_root_held_at = ?,
+      workspace_resume_tokens = '["synthetic-resume"]' WHERE id = ?`).run(h.gw.clock(), jobId);
+    const before = jobs.store.require(jobId);
+    const events = jobs.store.recentEvents(jobId, 100);
+    db.exec(failure === 'event'
+      ? `CREATE TRIGGER synthetic_failure BEFORE INSERT ON job_events WHEN NEW.type = 'project_identity_changed'
+          BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`
+      : `CREATE TRIGGER synthetic_failure BEFORE UPDATE OF workspace_root_held_at ON jobs WHEN NEW.workspace_root_held_at IS NULL
+          BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`);
+    h.fake.holdResponses.delete('t3_thread_launch');
+    h.fake.releaseHeld();
+    await tick;
+    const after = jobs.store.require(jobId);
+    for (const field of ['threadId', 'threadTitle', 'threadLink', 'lastRunId', 'state', 'workspaceRootHeldAt', 'workspaceResumeTokens'] as const) {
+      assert.deepEqual(after[field], before[field], field);
+    }
+    assert.equal(jobs.store.hasProjectConflict(jobId), false);
+    assert.deepEqual(jobs.store.recentEvents(jobId, 100), events);
+    assert.equal(h.fake.launches.length, 1);
+    db.exec('DROP TRIGGER synthetic_failure');
+    const launched = h.fake.threadForJob(jobId);
+    jobs.store.noteProjectConflict(jobId, { threadId: launched.threadId, threadTitle: before.title, lastRunId: launched.runs[0]!.runId });
+    const committed = jobs.store.require(jobId);
+    assert.equal(committed.threadId, launched.threadId);
+    assert.equal(committed.state, 'failed');
+    assert.equal(committed.workspaceRootHeldAt, null);
+    assert.deepEqual(committed.workspaceResumeTokens, []);
+    assert.equal(jobs.store.recentEvents(jobId, 100).filter((event) => event.type === 'project_identity_changed').length, 1);
+  });
+}
+
+for (const detail of ['unchanged', 'unavailable', 'storage_failure'] as const) {
+  test(`fresh project-aware monitoring persists the conflict without relying on ${detail} detail reads`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const thread = h.fake.threadForJob(jobId);
+    h.fake.finishTurn(thread.threadId, 'Synthetic original final reply');
+    thread.settled = true;
+    await h.tick();
+    const { jobs, db } = h.gw.services;
+    h.fake.threadListPages.set(0, { projectId: null, threads: [{ threadId: thread.threadId, projectId: 'project-2',
+      status: thread.status, settled: true, latestRunId: thread.runs.at(-1)!.runId, updatedAt: thread.updatedAt,
+    }], nextCursor: null, total: 1 });
+    if (detail === 'unavailable') h.fake.readFailures.set(thread.threadId, { code: 'unavailable', message: 'Synthetic unavailable' });
+    if (detail === 'storage_failure') db.exec(`CREATE TRIGGER synthetic_failure BEFORE INSERT ON job_project_conflicts
+      BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`);
+    h.fake.reads.length = 0;
+    await h.tickAfter(MINUTE);
+    assert.equal(h.fake.reads.length, 0, 'an explicit summary conflict is evidence without a detail read');
+    if (detail === 'storage_failure') {
+      assert.equal(jobs.store.hasProjectConflict(jobId), false);
+      assert.equal(jobs.store.require(jobId).state, 'idle');
+      db.exec('DROP TRIGGER synthetic_failure');
+      await h.tick();
+    }
+    assert.equal(jobs.store.hasProjectConflict(jobId), true);
+    assert.equal(jobs.store.require(jobId).state, 'failed');
+    assert.equal(jobs.store.require(jobId).latestMessageExcerpt, 'Synthetic original final reply');
+  });
+}
+
+for (const action of ['work_status', 'work_cancel'] as const) {
+  test(`${action} retains detected identity failure when its durable marker cannot be written`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const { db, config, jobs } = h.gw.services;
+    setProjectAccess(db, h.agent.clientId, [projectGrant(config, 'pilot')]);
+    h.fake.threadForJob(jobId).projectId = 'project-2';
+    db.exec(`CREATE TRIGGER synthetic_failure BEFORE INSERT ON job_project_conflicts
+      BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`);
+    const result = await h.agent.callError(action, { jobId });
+    assert.equal(result.code, action === 'work_status' ? 'insufficient_scope' : 'job_state_conflict');
+    assert.equal(jobs.store.require(jobId).state, 'running');
+    assert.equal(jobs.store.hasProjectConflict(jobId), false);
+    assert.ok(!h.fake.calls.includes('t3_thread_interrupt'));
+    db.exec('DROP TRIGGER synthetic_failure');
+  });
+}
+
+for (const action of ['work_respond', 'standing_cancel', 'work_status', 'restricted_status_storage_failure'] as const) {
+  test(`${action} rechecks identity after its pending-request read`, async (t) => {
+    const h = await startJobHarness(t);
+    let jobId: string;
+    if (action === 'standing_cancel') {
+      const thread = h.fake.launchDirect({ projectId: 'project-1', title: 'Synthetic standing thread', message: 'Synthetic task' });
+      h.fake.finishTurn(thread.threadId, 'Synthetic original reply');
+      jobId = (await h.gw.services.jobs.adopt({ project: 'pilot', threadId: thread.threadId })).job.id;
+    } else {
+      jobId = (await startJob(h.agent)).jobId;
+      await h.tick();
+    }
+    const job = h.gw.services.jobs.store.require(jobId);
+    const thread = h.fake.threads.get(job.threadId!)!;
+    const requestId = h.fake.askQuestion(thread.threadId, [{ id: 'q', header: 'Synthetic', question: 'Synthetic question', options: [] }]);
+    if (action === 'standing_cancel') thread.status = 'interrupted'; // Supported stopped thread with a retained question.
+    await h.tickAfter(MINUTE);
+    const statusAction = action === 'work_status' || action === 'restricted_status_storage_failure';
+    if (action === 'restricted_status_storage_failure') {
+      const { db, config } = h.gw.services;
+      setProjectAccess(db, h.agent.clientId, [projectGrant(config, 'pilot')]);
+      db.exec(`CREATE TRIGGER synthetic_failure BEFORE INSERT ON job_project_conflicts
+        BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`);
+    }
+    const tool = statusAction ? 't3_pending_request_read' : 't3_pending_request_list';
+    h.fake.holdResponses.add(tool);
+    const call = h.agent.client.callTool({ name: action === 'standing_cancel' ? 'work_cancel' : statusAction ? 'work_status' : action,
+      arguments: { jobId, ...(action === 'work_respond' ? { requestId, answers: {} } : {}) } });
+    await h.fake.whenHeld(tool);
+    thread.projectId = 'project-2';
+    h.fake.holdResponses.delete(tool);
+    h.fake.releaseHeld();
+    const result = await call;
+    if (action === 'work_status') {
+      assert.notEqual(result.isError, true);
+      const status = result.structuredContent as { state: string; pendingRequests: unknown[]; settled: boolean | null };
+      assert.equal(status.state, 'failed');
+      assert.deepEqual(status.pendingRequests, []);
+      assert.equal(status.settled, null);
+    } else assert.equal(result.isError, true);
+    assert.equal(h.gw.services.jobs.store.hasProjectConflict(jobId), action !== 'restricted_status_storage_failure');
+    if (action === 'restricted_status_storage_failure') {
+      assert.equal(result.isError, true);
+      assert.ok(JSON.stringify(result.content).includes('insufficient_scope'));
+      assert.ok(!JSON.stringify(result.content).includes('Synthetic question'));
+    }
+    assert.equal(h.fake.responses.length, 0);
+    assert.ok(!h.fake.calls.includes('t3_thread_interrupt'));
+  });
+}
+
+for (const action of ['work_respond', 'work_cancel'] as const) {
+  test(`${action} respects an ordinary terminal state change during its read preflight`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const thread = h.fake.threadForJob(jobId);
+    const requestId = h.fake.askQuestion(thread.threadId, [{ id: 'q', header: 'Synthetic', question: 'Synthetic question', options: [] }]);
+    await h.tick();
+    const tool = action === 'work_respond' ? 't3_pending_request_list' : 't3_thread_read';
+    h.fake.holdResponses.add(tool);
+    const call = h.agent.callError(action, { jobId, ...(action === 'work_respond' ? { requestId, answers: {} } : {}) });
+    await h.fake.whenHeld(tool);
+    h.gw.services.jobs.store.transition(jobId, { from: ['needs_input'], to: 'cancelled' });
+    h.fake.holdResponses.delete(tool);
+    h.fake.releaseHeld();
+    assert.equal((await call).code, 'job_state_conflict');
+    assert.equal(h.gw.services.jobs.store.require(jobId).state, 'cancelled');
+    assert.equal(h.fake.responses.length, 0);
+    assert.ok(!h.fake.calls.includes('t3_thread_interrupt'));
+    assert.equal(h.gw.services.jobs.store.hasProjectConflict(jobId), false);
+  });
+}
+
+for (const change of ['new_question', 'idle', 'cancelled', 'project_conflict'] as const) {
+  test(`answer completion preserves a concurrent ${change} observation`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const thread = h.fake.threadForJob(jobId);
+    const requestId = h.fake.askQuestion(thread.threadId, [{ id: 'q', header: 'Synthetic', question: 'Synthetic question', options: [] }]);
+    await h.tick();
+    const store = h.gw.services.jobs.store;
+    h.fake.holdResponses.add('t3_pending_request_respond');
+    const call = h.agent.client.callTool({ name: 'work_respond', arguments: { jobId, requestId, answers: {} } });
+    await h.fake.whenHeld('t3_pending_request_respond');
+    if (change === 'project_conflict') store.noteProjectConflict(jobId);
+    else store.transition(jobId, { from: ['needs_input'], to: change === 'new_question' ? 'needs_input' : change,
+      changes: { pendingRequestIds: change === 'new_question' ? ['synthetic-new-request'] : [] } });
+    const before = store.require(jobId);
+    const events = store.recentEvents(jobId, 100);
+    h.fake.holdResponses.delete('t3_pending_request_respond');
+    h.fake.releaseHeld();
+    const result = await call;
+    assert.equal(result.isError === true, change === 'project_conflict');
+    const after = store.require(jobId);
+    assert.equal(after.state, before.state);
+    assert.deepEqual(after.pendingRequestIds, before.pendingRequestIds);
+    assert.equal(h.fake.responses.length, 1);
+    if (change === 'cancelled' || change === 'project_conflict') assert.deepEqual(store.recentEvents(jobId, 100), events);
+  });
+}
+
+
+test('an explicit summary from before a concurrent resume cannot end the newer generation', async (t) => {
+  const h = await startJobHarness(t);
+  const jobId = (await startJob(h.agent)).jobId;
+  await h.tick();
+  const thread = h.fake.threadForJob(jobId);
+  h.fake.finishTurn(thread.threadId, 'Synthetic final reply');
+  thread.settled = true;
+  await h.tick();
+  h.fake.threadListPages.set(0, { projectId: null, threads: [{ threadId: thread.threadId, projectId: 'project-2',
+    status: thread.status, settled: true, latestRunId: thread.runs.at(-1)!.runId, updatedAt: thread.updatedAt,
+  }], nextCursor: null, total: 1 });
+  h.fake.holdResponses.add('t3_thread_list');
+  const tick = h.tickAfter(MINUTE);
+  await h.fake.whenHeld('t3_thread_list');
+  await h.agent.call('work_continue', { jobId, message: 'Synthetic new turn', requestId: 'new-generation' });
+  h.fake.holdResponses.delete('t3_thread_list');
+  h.fake.releaseHeld();
+  await tick;
+  assert.equal(h.gw.services.jobs.store.hasProjectConflict(jobId), false);
+  assert.equal(h.gw.services.jobs.store.require(jobId).state, 'running');
+});
+
+test('a quiet standing cancellation notices a new turn during its pending-request read', async (t) => {
+  const h = await startJobHarness(t);
+  const launched = h.fake.launchDirect({ projectId: 'project-1', title: 'Synthetic standing thread', message: 'Synthetic task' });
+  h.fake.finishTurn(launched.threadId, 'Synthetic original reply');
+  const jobId = (await h.gw.services.jobs.adopt({ project: 'pilot', threadId: launched.threadId })).job.id;
+  h.fake.holdResponses.add('t3_pending_request_list');
+  const call = h.agent.callError('work_cancel', { jobId });
+  await h.fake.whenHeld('t3_pending_request_list');
+  h.fake.userTurn(launched.threadId, 'Synthetic concurrent turn');
+  h.fake.holdResponses.delete('t3_pending_request_list');
+  h.fake.releaseHeld();
+  assert.equal((await call).code, 'job_state_conflict');
+  assert.equal(h.gw.services.jobs.store.hasProjectConflict(jobId), false);
+  assert.ok(!h.fake.calls.includes('t3_thread_interrupt'));
+});
+
+
+test('an answer retains other verified pending requests before the watcher has recorded them', async (t) => {
+  const h = await startJobHarness(t);
+  const jobId = (await startJob(h.agent)).jobId;
+  await h.tick();
+  const thread = h.fake.threadForJob(jobId);
+  const questions = [{ id: 'q', header: 'Synthetic', question: 'Synthetic question', options: [] }];
+  const answeredId = h.fake.askQuestion(thread.threadId, questions);
+  const retainedId = h.fake.askQuestion(thread.threadId, questions);
+  assert.deepEqual(h.gw.services.jobs.store.require(jobId).pendingRequestIds, []);
+  await h.agent.call('work_respond', { jobId, requestId: answeredId, answers: {} });
+  assert.deepEqual(h.gw.services.jobs.store.require(jobId).pendingRequestIds, [retainedId]);
+});

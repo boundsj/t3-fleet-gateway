@@ -570,8 +570,8 @@ export class JobStore {
     return job;
   };
 
-  /** A mismatch invalidates cached identity evidence permanently; it never grants the destination project. */
-  noteProjectConflict(jobId: string): void {
+  /** Persist the optional launch binding, conflict marker, terminal state, event and reservation release atomically. */
+  noteProjectConflict(jobId: string, launch?: Pick<JobChanges, 'threadId' | 'threadTitle' | 'lastRunId' | 'threadLink'>): void {
     transaction(this.#db, () => {
       const current = this.require(jobId);
       const now = this.#clock();
@@ -579,6 +579,7 @@ export class JobStore {
       const next = isTerminal(current.state) ? current.state : 'failed';
       const detail = { reason: 'thread_project_changed', code: 'thread_project_changed' };
       this.#transition(jobId, { from: [current.state], to: next, changes: {
+        ...launch,
         lastErrorCode: 'thread_project_changed',
         lastErrorMessage: 'The thread changed project. Gateway tracking ended; review its workspace in T3. No stop was sent.',
         pendingRequestIds: [],
@@ -1052,6 +1053,28 @@ export class JobStore {
       this.completeIdempotencyKey(clientId, 'work_settle', requestId, JSON.stringify(result));
       const job = this.require(id);
       this.#insertEvent(id, 'thread_settled', job.state, job.state, {}, this.#clock());
+    });
+  }
+
+  /** Complete only this answer on the current binding; concurrent lifecycle observations keep their state and questions. */
+  recordAnswer(expected: Job, requestId: string, verifiedPending: readonly string[], resumeToken?: string): Job {
+    return transaction(this.#db, () => {
+      const current = this.require(expected.id);
+      if (this.hasProjectConflict(current.id) || current.hostId !== expected.hostId || current.threadId !== expected.threadId ||
+          current.t3ProjectId !== expected.t3ProjectId) {
+        throw new GatewayError('job_state_conflict', 'The tracked project identity changed while the answer was in flight.');
+      }
+      if (!isTerminal(current.state)) {
+        const unchanged = JSON.stringify(current) === JSON.stringify(expected);
+        const remaining = (unchanged ? verifiedPending : current.pendingRequestIds).filter((id) => id !== requestId);
+        const next = unchanged && remaining.length === 0 && (current.state === 'needs_input' || current.state === 'idle') ? 'running'
+          : unchanged && remaining.length > 0 && current.state === 'idle' ? 'needs_input' : current.state;
+        this.#insertEvent(current.id, 'input_answered', current.state, current.state, { requestId }, this.#clock());
+        this.#transition(current.id, { from: [current.state], to: next, expected: current,
+          changes: { pendingRequestIds: remaining }, detail: { reason: next === 'needs_input' ? 'question' : 'input_answered' } });
+      }
+      if (resumeToken !== undefined) this.#settleResume(current.id, resumeToken);
+      return this.require(current.id);
     });
   }
 

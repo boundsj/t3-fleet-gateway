@@ -101,8 +101,8 @@ export class T3TransportError extends GatewayError {
 
 /** A tracked conversation no longer has the identity under which the gateway accepted it. */
 export class ThreadIdentityError extends GatewayError {
-  constructor() {
-    super('job_state_conflict', "The thread's project identity could not be confirmed. Review the workspace change in T3.");
+  constructor(options?: { cause?: unknown }) {
+    super('job_state_conflict', "The thread's project identity could not be confirmed. Review the workspace change in T3.", options);
   }
 }
 
