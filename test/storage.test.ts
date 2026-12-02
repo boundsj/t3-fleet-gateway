@@ -74,6 +74,7 @@ describe('database', () => {
       'idempotency_keys',
       'job_events',
       'job_launch_attachments',
+      'job_project_conflicts',
       'job_turns',
       'jobs',
       'oauth_clients',
@@ -136,7 +137,7 @@ describe('database', () => {
     const db = openDatabase(path);
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 25);
+    assert.equal(SCHEMA_VERSION, 26);
     const after = db.prepare('SELECT * FROM jobs ORDER BY rowid').all() as Record<string, unknown>[];
     assert.deepEqual(
       after.map(
@@ -565,7 +566,7 @@ CREATE TABLE jobs (
     const db = openDatabase(path);
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 25);
+    assert.equal(SCHEMA_VERSION, 26);
     assert.deepEqual(['jobs', 'job_events', 'idempotency_keys'].map((table) => rowsWithoutV12(db, table)), before, 'no existing column changes');
     const added = db.prepare('SELECT workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at FROM jobs ORDER BY rowid').all().map((row) => ({ ...row }));
     assert.deepEqual(added, Array(2).fill({ workspace_kind: null, workspace_root_key: null, workspace_root_held_at: null, workspace_resume_tokens: '[]', probe_attempts: 0, probe_retry_at: null }));
@@ -580,7 +581,7 @@ CREATE TABLE jobs (
     db.prepare("UPDATE jobs SET host_id = 'other' WHERE id = 'legacy0002'").run();
     hold('legacy0002', 'folder-a');
     assert.throws(() => db.prepare("UPDATE jobs SET workspace_kind = 'checkout' WHERE id = 'legacy0001'").run(), /CHECK/);
-    assert.throws(() => migrate(db, MIGRATIONS.slice(0, 11)), /schema version 25 is newer than this build supports \(11\)/);
+    assert.throws(() => migrate(db, MIGRATIONS.slice(0, 11)), /schema version 26 is newer than this build supports \(11\)/);
     assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     const fresh = openDatabase(join(tempDir(t), 'fresh.db'));
     t.after(() => fresh.close());
@@ -903,4 +904,28 @@ test('migration 20 gives existing bearer tokens safe IDs without changing their 
   assert.equal(metadata.last_used_at, null);
   assert.deepEqual(db.prepare('SELECT * FROM operator_token_calls').all(), []);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+
+test('migration 26 preserves a populated version 25 ledger and starts with no project conflicts', (t) => {
+  const db = new DatabaseSync(join(tempDir(t), 'project-conflicts.db'));
+  t.after(() => db.close());
+  migrate(db, MIGRATIONS.slice(0, 25));
+  db.exec(`INSERT INTO jobs (id, client_id, request_id, project_alias, host_id, state, task, title, branch, runtime_mode,
+    created_at, updated_at, state_changed_at, t3_project_id, t3_thread_id, latest_message_excerpt)
+    VALUES ('history001', 'c', 'r', 'pilot', 'main', 'idle', 'Synthetic', 'Synthetic', 'b', 'auto', 1, 2, 2,
+      'project-1', 'thread-a', 'Synthetic reply');
+    INSERT INTO job_events (job_id, type, from_state, to_state, created_at)
+      VALUES ('history001', 'turn_finished', 'running', 'idle', 3);`);
+  const before = ['jobs', 'job_events'].map((table) => db.prepare(`SELECT * FROM ${table}`).all());
+  migrate(db);
+  assert.deepEqual(['jobs', 'job_events'].map((table) => db.prepare(`SELECT * FROM ${table}`).all()), before);
+  assert.deepEqual(db.prepare('SELECT * FROM job_project_conflicts').all(), []);
+  const store = new JobStore(db, () => 100, silentLogger);
+  store.noteProjectConflict('history001');
+  store.noteProjectConflict('history001');
+  assert.equal(new JobStore(db, () => 200, silentLogger).hasProjectConflict('history001'), true);
+  assert.equal(db.prepare('SELECT observed_at FROM job_project_conflicts').get()!.observed_at, 100);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.throws(() => migrate(db, MIGRATIONS.slice(0, 25)), /newer than this build supports/);
 });

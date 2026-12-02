@@ -570,6 +570,15 @@ export class JobStore {
     return job;
   };
 
+  /** A mismatch invalidates cached identity evidence permanently; it never grants the destination project. */
+  noteProjectConflict(jobId: string): void {
+    this.#db.prepare('INSERT OR IGNORE INTO job_project_conflicts (job_id, observed_at) VALUES (?, ?)').run(jobId, this.#clock());
+  }
+
+  hasProjectConflict(jobId: string): boolean {
+    return !!this.#db.prepare('SELECT 1 FROM job_project_conflicts WHERE job_id = ?').get(jobId);
+  }
+
   projectAccess(clientId: string): ProjectAccess {
     return projectAccess(this.#db, clientId);
   }
@@ -748,12 +757,14 @@ export class JobStore {
         if (key) {
           if (key.inputHash !== adoption.inputHash) throw new GatewayError('request_id_conflict', 'This requestId was used for a different adoption.');
           const replay = this.require(key.jobId);
+          if (this.hasProjectConflict(replay.id)) throw new GatewayError('job_state_conflict', 'The tracked project identity needs operator review.');
           if (replay.hostId !== job.hostId) throw new GatewayError('insufficient_scope', 'The earlier adoption is on a different host.');
           return { job: replay, created: false };
         }
       }
       const existing = adoption ? this.jobForThread(job.hostId, job.threadId) : this.openJobForThread(job.threadId, job.hostId);
       if (existing) {
+        if (this.hasProjectConflict(existing.id)) throw new GatewayError('job_state_conflict', 'The tracked project identity needs operator review.');
         if (existing.standing && (adoption
           ? existing.origin === 'adopted' && existing.t3ProjectId === job.t3ProjectId
           : existing.projectAlias === job.projectAlias)) {

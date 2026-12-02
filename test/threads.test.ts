@@ -301,14 +301,15 @@ test('adopted resumes revalidate project membership and runtime ceilings; observ
   assert.equal(h.fake.responses.length, 0);
   await h.agent.call('work_status', { jobId: job.jobId });
   thread.runtimeMode = 'auto';
-  thread.projectId = 'project-2';
-  assert.equal((await h.agent.callError('work_continue', { jobId: job.jobId, message: 'Synthetic', requestId: 'resume' })).code, 'job_state_conflict');
-  assert.equal(h.fake.sends.length, 0);
-  thread.projectId = 'project-1';
   thread.questions.clear();
   await h.agent.call('work_continue', { jobId: job.jobId, message: 'Synthetic', requestId: 'resume' });
-  assert.equal(h.fake.sends.length, 1, 'a refused preflight does not poison the request id');
+  assert.equal(h.fake.sends.length, 1, 'a refused runtime preflight does not poison the request id');
   assert.equal(thread.runtimeMode, 'auto');
+  thread.projectId = 'project-2';
+  assert.equal((await h.agent.callError('work_continue', { jobId: job.jobId, message: 'Synthetic', requestId: 'moved' })).code, 'job_state_conflict');
+  thread.projectId = 'project-1';
+  assert.equal((await h.agent.callError('work_continue', { jobId: job.jobId, message: 'Synthetic', requestId: 'moved' })).code, 'job_state_conflict');
+  assert.equal(h.fake.sends.length, 1, 'returning to the old project cannot certify intervening history');
 });
 
 test('archived and delegated child threads cannot be adopted; gateway launch markers cannot be hijacked before reconciliation', async (t) => {

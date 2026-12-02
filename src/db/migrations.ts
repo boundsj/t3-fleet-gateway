@@ -578,6 +578,14 @@ CREATE INDEX staged_attachments_expiry ON staged_attachments(expires_at);`,
     sql: `ALTER TABLE webhook_health ADD COLUMN auth_rejected_at INTEGER;
 ALTER TABLE webhook_health ADD COLUMN auth_rejected_status INTEGER;`,
   },
+  {
+    version: 26,
+    name: 'tracked thread project conflicts',
+    sql: `CREATE TABLE job_project_conflicts (
+  job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+  observed_at INTEGER NOT NULL
+) STRICT;`,
+  },
 ];
 
 /**

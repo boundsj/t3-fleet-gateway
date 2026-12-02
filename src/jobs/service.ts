@@ -8,7 +8,7 @@ import { resolveProject } from '../hosts/projects.ts';
 import type { HostRegistry } from '../hosts/registry.ts';
 import type { Logger } from '../log.ts';
 import { THREAD_READ_SCOPE, THREAD_CONTROL_SCOPE, permits, permittedHosts, type AccessLevel, type Scope } from '../oauth/scopes.ts';
-import { T3TransportError, type T3Client } from '../t3/client.ts';
+import { projectReader, ThreadIdentityError, T3TransportError, type ThreadReader } from '../t3/client.ts';
 import { T3ToolError } from '../t3/results.ts';
 import type { ThreadItem, ThreadRead } from '../t3/schemas.ts';
 import { cleanThreadTitle, ThreadCatalog } from '../hosts/threads.ts';
@@ -434,15 +434,28 @@ export class JobService {
     }
   }
 
-  /** Imported threads can be reconfigured in T3. Resuming must not bypass the current project or host ceiling. */
-  async #validateAdoptedResume(job: Job): Promise<void> {
-    if (job.origin !== 'adopted' || job.threadId === null) return;
+  #identityReader(job: Job): ThreadReader {
+    const reader = projectReader(this.#registry.client(job.hostId), job.t3ProjectId);
+    return { readThread: async (input) => {
+      if (this.store.hasProjectConflict(job.id)) throw new ThreadIdentityError();
+      try { return await reader.readThread(input); }
+      catch (error) {
+        if (error instanceof ThreadIdentityError) this.store.noteProjectConflict(job.id);
+        throw error;
+      }
+    } };
+  }
+
+  /** Every resume confirms the pinned project; imports also recheck lineage and runtime ceilings. */
+  async #validateResume(job: Job): Promise<void> {
+    if (job.threadId === null) return;
     const host = this.#config.hosts.find((candidate) => candidate.id === job.hostId);
-    if (!host) throw new GatewayError('not_found', 'The adopted thread host is no longer configured.');
+    if (!host) throw new GatewayError('not_found', 'The thread host is no longer configured.');
     // State only, messages view; no history is needed to validate the resume policy.
-    const { thread } = await this.#registry.client(job.hostId).readThread({
+    const { thread } = await this.#identityReader(job).readThread({
       threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
     });
+    if (job.origin !== 'adopted') return;
     await this.#requireExternalEligibility(job.hostId, thread);
     if (thread.threadId !== job.threadId || thread.projectId !== job.t3ProjectId) {
       throw new GatewayError('job_state_conflict', 'The imported thread changed project or is no longer a resumable thread. Check it in T3.');
@@ -827,23 +840,33 @@ export class JobService {
     }
     // State only, messages view: settlement belongs to T3 and is never inferred from the ledger.
     let settlement: { settled: boolean | null; settledAt: string | null } = { settled: null, settledAt: null };
+    let identityConfirmed = false;
     if (job.threadId !== null) {
       try {
-        const read = await this.#registry.client(job.hostId).readThread({
+        const read = await this.#identityReader(job).readThread({
           threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
         });
+        identityConfirmed = true;
         settlement = { settled: read.thread.settled ?? null, settledAt: read.thread.settledAt ?? null };
-      } catch { /* A host that cannot answer leaves settlement unknown; ledger status remains available. */ }
+      } catch (error) {
+        if (error instanceof ThreadIdentityError) throw error;
+        // A host that cannot answer leaves settlement unknown; ledger status remains available.
+      }
     }
     const pendingRequests = await Promise.all(
       job.pendingRequestIds.map(async (requestId, index): Promise<QuestionRequest> => {
         if (pendingRequestId !== undefined ? requestId !== pendingRequestId : index >= MAX_QUESTION_READS) {
           return { requestId, questions: null, questionsUnavailable: 'read_limit' };
         }
-        if (job.threadId === null) return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
+        if (job.threadId === null || !identityConfirmed) return { requestId, questions: null, questionsUnavailable: 'temporarily_unreadable' };
         return this.#questions(job.hostId, job.threadId, requestId);
       }),
     );
+    if (pendingRequests.some((request) => request.questions !== null)) {
+      await this.#identityReader(job).readThread({
+        threadId: job.threadId!, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
+      });
+    }
     return {
       job,
       ...settlement,
@@ -858,7 +881,7 @@ export class JobService {
     const job = this.#jobFor(caller, jobId, 'read');
     if (query.before !== undefined && query.after !== undefined) throw new GatewayError('invalid_argument', 'Pass before or after, not both.');
     if (job.threadId === null) throw new GatewayError('job_state_conflict', `Job ${jobId} has no T3 thread yet (${job.state}), so it has no messages.`);
-    return { job, page: await readWorkerMessages(this.#registry.client(job.hostId), job.threadId, job.readPosition, query) };
+    return { job, page: await readWorkerMessages(this.#identityReader(job), job.threadId, job.readPosition, query) };
   }
 
   async #questions(hostId: string, threadId: string, requestId: string): Promise<QuestionRequest> {
@@ -910,8 +933,13 @@ export class JobService {
     let activity: ActivityRead;
     try {
       read = await readToEnd(client, input.threadId);
+      if (read.thread.projectId !== projectId) {
+        if (adoption) throw new GatewayError('not_found', 'No thread in that project.');
+        throw new GatewayError('invalid_argument',
+          `Thread ${input.threadId} belongs to T3 project ${read.thread.projectId}, not to project "${project.alias}" (T3 project ${projectId}).`);
+      }
       questions = await client.listPendingRequests(input.threadId);
-      activity = await scanActivity(client, input.threadId, read.items.at(-1)?.position ?? read.nextPosition);
+      activity = await scanActivity(projectReader(client, projectId), input.threadId, read.items.at(-1)?.position ?? read.nextPosition);
     } catch (error) {
       if (error instanceof T3ToolError && /not_found/.test(error.t3Code)) {
         throw new GatewayError('not_found', `Host ${project.host} has no T3 thread ${input.threadId} (${error.t3Code}).`);
@@ -1057,7 +1085,7 @@ export class JobService {
     }
     const client = this.#registry.client(job.hostId);
     // Messages view for thread/run state; delegated work is checked separately in the activity view below.
-    const readState = () => client.readThread({ threadId: job.threadId!, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+    const readState = () => this.#identityReader(job).readThread({ threadId: job.threadId!, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
     const before = await readState();
     if (key) {
       // There is no T3 request key for organize. A crash/lost reply must never settle a resumed thread again.
@@ -1076,7 +1104,7 @@ export class JobService {
       // A partial scan cannot prove absence of delegated work, so fail closed at 2,000 items.
       let afterPosition: number | null = null;
       for (let page = 0; ; page++) {
-        const read = await client.readThread({
+        const read = await this.#identityReader(job).readThread({
           threadId: job.threadId, view: 'activity', afterPosition, limit: 100, runLimit: 1, maxCharsPerItem: 1,
         });
         if (read.items.some(isDelegatedWorkActive)) {
@@ -1176,7 +1204,7 @@ export class JobService {
       // hold a copy, and claimed only at the durable send boundary.
       releaseStaged = this.#reserveStaged(caller, items);
       ({ attachments, stagedIds } = this.#resolveAttachments(caller, items));
-      await this.#validateAdoptedResume(job);
+      await this.#validateResume(job);
     } catch (error) {
       releaseStaged();
       if (!key) this.store.releaseIdempotencyKey(caller.clientId, 'work_continue', input.requestId);
@@ -1253,7 +1281,7 @@ export class JobService {
         const client = this.#registry.client(job.hostId);
         if (attachments.length) {
           const uploaded = await client.uploadAttachments(attachments);
-          await this.#validateAdoptedResume(this.store.require(job.id));
+          await this.#validateResume(this.store.require(job.id));
           const current = this.store.require(job.id);
           if (!['idle', 'running', 'needs_input'].includes(current.state)) {
             throw new GatewayError('job_state_conflict', `Job ${job.id} is ${current.state}; the attachment follow-up was not sent.`);
@@ -1326,7 +1354,7 @@ export class JobService {
     if (job.threadId === null || isTerminal(job.state)) {
       throw new GatewayError('job_state_conflict', `Job ${job.id} is ${job.state}; it has no question to answer.`);
     }
-    await this.#validateAdoptedResume(job);
+    await this.#validateResume(job);
     const client = this.#registry.client(job.hostId);
     const pending = await client.listPendingRequests(job.threadId);
     if (!pending.includes(input.requestId)) {
@@ -1396,7 +1424,7 @@ export class JobService {
     try {
       const client = this.#registry.client(job.hostId);
       // The interrupt's retry key names the run it stops, so learn which run is active first.
-      const { thread } = await client.readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      const { thread } = await this.#identityReader(job).readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
       const result = await client.interruptThread({
         threadId: job.threadId,
         clientRequestId: cancelRequestId(job.id, thread.activeRunId ?? thread.latestRunId),
@@ -1404,7 +1432,7 @@ export class JobService {
       });
       status = result.status;
     } catch (error) {
-      if (error instanceof T3ToolError) throw error;
+      if (error instanceof T3ToolError || error instanceof ThreadIdentityError) throw error;
       this.#logger.warn('jobs.interrupt_deferred', { jobId: job.id, errorCode: describeError(error).code });
       const requested = this.store.transition(job.id, request) ?? this.store.require(job.id);
       return { job: requested, outcome: requested.state === 'cancel_requested' ? 'cancel_requested' : 'already_finished', delivered: false };
@@ -1434,7 +1462,7 @@ export class JobService {
     const client = this.#registry.client(job.hostId);
     let status: string;
     try {
-      const { thread } = await client.readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      const { thread } = await this.#identityReader(job).readThread({ threadId: job.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
       if (thread.activeRunId === null && !isActiveStatus(thread.status)) {
         // T3 may keep a question listed after its turn was interrupted; only an answer clears it.
         const pendingQuestionIds = await client.listPendingRequests(job.threadId);
@@ -1483,12 +1511,12 @@ export class JobService {
  * first message that may still change, so a message being streamed is read again once settled) with the
  * thread's state. Bounded by MAX_ADOPT_PAGES; a longer thread is caught up by the watcher.
  */
-async function readToEnd(client: T3Client, threadId: string): Promise<ThreadRead> {
+async function readToEnd(client: ThreadReader, threadId: string): Promise<ThreadRead> {
   let afterPosition: number | null = null;
   let read: ThreadRead | undefined;
   let kept: ThreadItem[] = [];
   for (let page = 0; page < MAX_ADOPT_PAGES; page++) {
-    read = await client.readThread({ threadId, view: 'messages', afterPosition, limit: 100, runLimit: 5, maxCharsPerItem: EXCERPT_CHARS });
+    read = await client.readThread({ threadId, ...(read ? { expectedProjectId: read.thread.projectId } : {}), view: 'messages', afterPosition, limit: 100, runLimit: 5, maxCharsPerItem: EXCERPT_CHARS });
     kept = kept.some(holdsReadPosition) ? [...kept, ...read.items] : read.items;
     if (!read.hasMore || read.nextPosition === null || read.nextPosition === afterPosition) break;
     afterPosition = read.nextPosition;

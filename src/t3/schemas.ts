@@ -193,6 +193,7 @@ export type ThreadRead = z.infer<typeof threadReadSchema>;
 
 /** Monitoring keeps only lifecycle metadata; titles, model settings and unrelated catalog content are discarded. */
 export const monitoringThreadSchema = z.object({
+  projectId: z.string().optional(),
   threadId: responseThreadIdSchema,
   latestRunId: z.string().nullable(),
   status: z.string(),

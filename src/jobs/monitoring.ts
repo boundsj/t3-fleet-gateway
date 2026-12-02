@@ -75,8 +75,15 @@ export class SettledJobMonitor {
       const job = this.#store.get(original.id);
       if (!job || job.monitoringGeneration !== original.monitoringGeneration || job.monitoringSettledAt === null || job.state !== 'idle') continue;
       if (observation && observation.at > (job.monitoringCheckedAt ?? -Infinity)) {
-        if (unchanged(job, observation.thread)) this.#store.confirmMonitoring(job, observation.at);
-        else { this.#store.wakeMonitoring(job.id); wake.add(job.id); }
+        if (unchanged(job, observation.thread)) {
+          if (observation.thread.projectId !== undefined) this.#store.confirmMonitoring(job, observation.at);
+          else if (fallback) {
+            // Older summaries cannot confirm identity or postpone the bounded direct backstop forever.
+            fallbacks--;
+            scan.fallbackAttempts.set(job.id, this.#clock());
+            wake.add(job.id);
+          }
+        } else { this.#store.wakeMonitoring(job.id); wake.add(job.id); }
       } else if (fallback && this.#clock() - lastChecked(job) >= FALLBACK_INTERVAL) {
         fallbacks--;
         scan.fallbackAttempts.set(job.id, this.#clock());
@@ -89,5 +96,6 @@ export class SettledJobMonitor {
 }
 
 function unchanged(job: Job, thread: MonitoringThread): boolean {
-  return thread.settled && quietThread(thread.status) && thread.latestRunId === job.lastRunId && thread.updatedAt === job.monitoringUpdatedAt;
+  return (thread.projectId === undefined || thread.projectId === job.t3ProjectId) && thread.settled && quietThread(thread.status) &&
+    thread.latestRunId === job.lastRunId && thread.updatedAt === job.monitoringUpdatedAt;
 }

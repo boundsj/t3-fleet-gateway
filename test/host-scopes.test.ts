@@ -425,6 +425,7 @@ describe('host grants: work tools on two hosts', () => {
     const unknownHost = 'not_found: No host "mini". fleet_status lists the hosts you can use.';
     const unknownAlias = 'not_found: No project "mini-scratch". Known projects: beta. fleet_status lists them.';
     const { mini, macbook, gw, tick } = await startFleet(t, { scratch: true });
+    mini.scratchProjectId = 'project-2';
     const miniOperate = await connect(t, gw, 'operate', ['mini']);
     const macbookOnly = await connect(t, gw, 'operate', ['macbook']);
     const miniReader = await connect(t, gw, 'read', ['mini']);

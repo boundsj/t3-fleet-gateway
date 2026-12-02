@@ -1,4 +1,4 @@
-import type { T3Client } from '../t3/client.ts';
+import type { ThreadReader } from '../t3/client.ts';
 import type { ThreadItem } from '../t3/schemas.ts';
 import { isUnsettled, isWorkerMessage } from './derive.ts';
 
@@ -54,14 +54,14 @@ export interface MessagePage {
   hasMore: boolean;
 }
 
-function scanRead(client: T3Client, threadId: string, afterPosition: number | null) {
+function scanRead(client: ThreadReader, threadId: string, afterPosition: number | null) {
   return client.readThread({ threadId, view: 'messages', afterPosition, limit: WINDOW, runLimit: 1, maxCharsPerItem: 1 });
 }
 
 const workerCount = (items: readonly ThreadItem[]) => items.filter(isWorkerMessage).length;
 
 /** Messages-view items after `after`, until more than `want` worker messages are seen or the thread ends. */
-async function scanForward(client: T3Client, threadId: string, after: number | null, want: number): Promise<{ items: ThreadItem[]; complete: boolean }> {
+async function scanForward(client: ThreadReader, threadId: string, after: number | null, want: number): Promise<{ items: ThreadItem[]; complete: boolean }> {
   const items: ThreadItem[] = [];
   let position = after;
   for (let reads = 0; reads < MAX_SCAN_READS; reads++) {
@@ -79,7 +79,7 @@ async function scanForward(client: T3Client, threadId: string, after: number | n
  * Messages-view items before `before`, newest windows first, until more than `want` worker messages are
  * seen or the start is reached. `lowest`: the scan covered every position from it up to `before`.
  */
-async function scanBack(client: T3Client, threadId: string, before: number, want: number): Promise<{ items: ThreadItem[]; lowest: number }> {
+async function scanBack(client: ThreadReader, threadId: string, before: number, want: number): Promise<{ items: ThreadItem[]; lowest: number }> {
   const items: ThreadItem[] = [];
   let upper = before;
   let reads = 0;
@@ -116,7 +116,7 @@ async function scanBack(client: T3Client, threadId: string, before: number, want
 }
 
 /** The full text of each message, read by item id. A message T3 no longer has is left out. */
-async function withText(client: T3Client, threadId: string, chosen: readonly ThreadItem[], maxChars: number): Promise<WorkerMessage[]> {
+async function withText(client: ThreadReader, threadId: string, chosen: readonly ThreadItem[], maxChars: number): Promise<WorkerMessage[]> {
   const read = await Promise.all(
     chosen.map(async (item) => {
       const { items } = await client.readThread({ threadId, view: 'messages', itemId: item.itemId, runLimit: 1, maxCharsPerItem: maxChars });
@@ -151,7 +151,7 @@ function laterThan(chosen: readonly ThreadItem[], fallback: number | null): numb
  * One page of the thread's worker messages. The latest are found from `readPosition` (the job's
  * messages-view position, which the watcher keeps near the end): forward to the end, then back.
  */
-export async function readWorkerMessages(client: T3Client, threadId: string, readPosition: number | null, query: MessageQuery): Promise<MessagePage> {
+export async function readWorkerMessages(client: ThreadReader, threadId: string, readPosition: number | null, query: MessageQuery): Promise<MessagePage> {
   const { limit, maxChars } = query;
   if (query.after !== undefined) {
     const { items, complete } = await scanForward(client, threadId, query.after, limit);
