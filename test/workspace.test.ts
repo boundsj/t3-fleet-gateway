@@ -795,6 +795,44 @@ describe('resume ownership of a held folder', () => {
     assert.equal(store(h).require(q.jobId).state, 'running');
   });
 
+  for (const observed of ['running', 'idle'] as const) {
+    test(`an answered resume retains its idle root hold across a diagnostic update until observed ${observed}`, async (t) => {
+      const h = await probed(t, { maxConcurrentJobs: 4 });
+      const a = await idleRoot(h);
+      const q = await waitingJob(h);
+      const thread = h.fake.threadForJob(a.jobId);
+      const requestId = h.fake.askQuestion(thread.threadId,
+        [{ id: 'q1', header: 'H', question: 'Which?', options: [{ label: 'A', description: 'a' }] }]);
+      h.fake.holdResponses.add('t3_pending_request_respond');
+      const response = h.agent.call('work_respond', { jobId: a.jobId, requestId, answers: { q1: 'A' } });
+      await h.fake.whenHeld('t3_pending_request_respond');
+      const expected = store(h).require(a.jobId);
+      store(h).transition(a.jobId, { from: ['idle'], to: 'idle', expected,
+        changes: { lastErrorCode: 't3_invalid_response', lastErrorMessage: 'Synthetic diagnostic.' } });
+      h.fake.holdResponses.delete('t3_pending_request_respond');
+      h.fake.releaseHeld();
+      await response;
+      const answered = store(h).require(a.jobId);
+      assert.equal(answered.state, 'idle', 'answer completion preserves the concurrent ledger observation');
+      assert.equal(answered.lastErrorCode, 't3_invalid_response');
+      assert.deepEqual(answered.workspaceResumeTokens, [], 'the known answer settles only its operation');
+      assert.notEqual(answered.workspaceRootHeldAt, null, 'completion cannot free the folder before observing the resumed state');
+      assert.equal(store(h).require(q.jobId).state, 'queued');
+      if (observed === 'idle') h.fake.finishTurn(thread.threadId, 'Done before observation');
+      await h.tickAfter(2 * MINUTE);
+      if (observed === 'running') {
+        assert.equal(store(h).require(a.jobId).state, 'running');
+        assert.notEqual(holder(h, a.jobId), null, 'the observed active state takes over the hold');
+        assert.equal(store(h).require(q.jobId).state, 'queued');
+        h.fake.finishTurn(thread.threadId, 'Done after observation');
+        await h.tick();
+      }
+      assert.equal(holder(h, a.jobId), null, 'a guarded idle observation releases the completed resume hold');
+      await h.tick();
+      assert.equal(store(h).require(q.jobId).state, 'running');
+    });
+  }
+
   test('terminal state does not discard a pending attempt, and its definite settlement releases the folder', async (t) => {
     const h = await probed(t, { maxConcurrentJobs: 4 });
     const a = await idleRoot(h);

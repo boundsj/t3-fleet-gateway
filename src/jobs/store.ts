@@ -527,6 +527,8 @@ const ROOT_BUSY_MESSAGE =
 export interface TransitionOptions {
   /** An observation must still match its source snapshot, including when the state stayed the same. */
   expected?: Job;
+  /** A fresh guarded detail observation may release an idle folder after a completed resume. */
+  observedIdle?: boolean;
   events?: { type: string; detail?: EventDetail }[];
   gatewayTurn?: { runId: string; clientId: string };
   /** The observed active/latest run; lastRunId can still be the older run the watcher is following. */
@@ -855,7 +857,7 @@ export class JobStore {
     if (options.gatewayTurn) this.#recordTurn(id, options.gatewayTurn.runId, options.gatewayTurn.clientId);
     const now = this.#clock();
     const outcome: WriteOutcome = { contended: false };
-    if (!this.#write(current, options.changes ?? {}, now, options.to, outcome)) return current;
+    if (!this.#write(current, options.changes ?? {}, now, options.to, outcome, options.observedIdle === true && options.expected !== undefined)) return current;
     if (current.state !== options.to) {
       this.#insertEvent(id, 'state_changed', current.state, options.to, options.detail ?? {}, now, options.turnRunId);
       this.#logger.info('job.state_changed', {
@@ -941,14 +943,14 @@ export class JobStore {
     transaction(this.#db, () => this.#settleResume(id, token, true));
   }
 
-  #settleResume(id: string, token: string, success = true): void {
+  #settleResume(id: string, token: string, success = true, retainIdleRoot = false): void {
     const job = this.get(id);
     if (!job || !job.workspaceResumeTokens.includes(token)) return;
     // A known success also resolves retries of the same deduplicated T3 operation, never another follow-up.
     const operation = token.split('.')[0];
     const remaining = job.workspaceResumeTokens.filter((candidate) => success ? candidate.split('.')[0] !== operation : candidate !== token);
     const atRest = !holdsRoot(job.state, job.delegatedWork, job.delegatedUntracked);
-    if (remaining.length === 0 && atRest) {
+    if (remaining.length === 0 && atRest && !(retainIdleRoot && job.state === 'idle')) {
       this.#db.prepare("UPDATE jobs SET workspace_root_held_at = NULL, workspace_resume_tokens = '[]' WHERE id = ?").run(id);
     } else {
       this.#db.prepare('UPDATE jobs SET workspace_resume_tokens = ? WHERE id = ?').run(JSON.stringify(remaining), id);
@@ -1077,7 +1079,9 @@ export class JobStore {
         this.#transition(current.id, { from: [current.state], to: next, expected: current,
           changes: { pendingRequestIds: remaining }, detail: { reason: next === 'needs_input' ? 'question' : 'input_answered' } });
       }
-      if (resumeToken !== undefined) this.#settleResume(current.id, resumeToken);
+      // A concurrent observation can keep this job idle even though T3 accepted the answer. Settle the operation,
+      // but transfer its hold only to a recorded active state or a subsequent guarded idle observation.
+      if (resumeToken !== undefined) this.#settleResume(current.id, resumeToken, true, true);
       return this.require(current.id);
     });
   }
@@ -1272,9 +1276,9 @@ export class JobStore {
    * when one does (work T3 itself started in a folder the gateway handed to someone else, which no gateway can prevent) the job
    * is recorded as it is and `outcome.contended` is set. A reservation is given back when the write changes the job's state or its
    * delegated work and leaves it not occupying the folder. A write that changes neither (a poll of an idle job) never
-   * releases: a resume takes the reservation before it sends (`reserveRoot`).
+   * releases unless it is a fresh guarded idle observation: a resume takes the reservation before it sends (`reserveRoot`).
    */
-  #write(current: Job, changes: JobChanges, now: number, state?: JobState, outcome?: WriteOutcome): boolean {
+  #write(current: Job, changes: JobChanges, now: number, state?: JobState, outcome?: WriteOutcome, observedIdle = false): boolean {
     const sets: string[] = [];
     const params: (string | number | null)[] = [];
     let effective = changes;
@@ -1311,7 +1315,7 @@ export class JobStore {
         sets.push('workspace_root_held_at = ?');
         params.push(now);
       }
-    } else if (!holds && !resuming && current.workspaceRootHeldAt !== null && (moved || rootKey === null)) {
+    } else if (!holds && !resuming && current.workspaceRootHeldAt !== null && (moved || rootKey === null || (observedIdle && nextState === 'idle'))) {
       sets.push('workspace_root_held_at = NULL');
     }
     if (sets.length === 0) return false;

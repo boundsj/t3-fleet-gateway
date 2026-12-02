@@ -883,6 +883,7 @@ export class JobEngine {
     if (seen.state === job.state) {
       if (!store.transition(job.id, {
         from: [job.state], to: job.state, expected: job, changes,
+        observedIdle: seen.state === 'idle',
         turnRunId: read.thread.activeRunId ?? read.thread.latestRunId,
         events: [
           ...prEvents,
@@ -903,6 +904,7 @@ export class JobEngine {
       to: seen.state,
       expected: job,
       turnRunId: read.thread.activeRunId ?? read.thread.latestRunId,
+      observedIdle: seen.state === 'idle',
       changes,
       events: [...prEvents, ...recoveryEvents],
       detail: { reason: seen.reason, ...(seen.errorCode ? { code: seen.errorCode } : {}) },
