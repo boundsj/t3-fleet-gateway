@@ -311,8 +311,9 @@ export class JobEngine {
     if (error instanceof ThreadIdentityError) { this.#options.store.noteProjectConflict(job.id); return; }
     const described = describeError(error);
     const code = error instanceof T3ToolError ? error.t3Code : described.code;
-    this.#options.store.update(job.id, { lastErrorCode: code, lastErrorMessage: described.message });
-    this.#options.logger.warn(event, { jobId: job.id, hostId: job.hostId, errorCode: code });
+    const recorded = this.#options.store.transition(job.id, { from: [job.state], to: job.state, expected: job,
+      changes: { lastErrorCode: code, lastErrorMessage: described.message } });
+    if (recorded) this.#options.logger.warn(event, { jobId: job.id, hostId: job.hostId, errorCode: code });
   }
 
   /**
@@ -795,17 +796,19 @@ export class JobEngine {
       activity = await this.#readActivity(job, threadId);
     } catch (error) {
       if (!(error instanceof T3ToolError)) throw error;
-      logger.warn('jobs.watch_failed', { jobId: job.id, hostId: job.hostId, errorCode: error.t3Code });
+      let recorded: Job | undefined;
       if (/not_found/.test(error.t3Code)) {
-        store.transition(job.id, {
-          from: [job.state],
+        recorded = store.transition(job.id, {
+          from: [job.state], expected: job,
           to: job.state === 'cancel_requested' ? 'cancelled' : 'failed',
           changes: { lastErrorCode: 'thread_missing', lastErrorMessage: `T3 no longer has the job's thread (${error.t3Code}).` },
           detail: { reason: 'thread_missing', code: error.t3Code },
         });
       } else {
-        store.update(job.id, { lastErrorCode: error.t3Code, lastErrorMessage: error.message });
+        recorded = store.transition(job.id, { from: [job.state], to: job.state, expected: job,
+          changes: { lastErrorCode: error.t3Code, lastErrorMessage: error.message } });
       }
+      if (recorded) logger.warn('jobs.watch_failed', { jobId: job.id, hostId: job.hostId, errorCode: error.t3Code });
       return;
     }
     // Optional metadata must never change host health or suppress normal state observation.

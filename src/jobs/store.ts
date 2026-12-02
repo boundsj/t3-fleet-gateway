@@ -1057,7 +1057,8 @@ export class JobStore {
   }
 
   /** Complete only this answer on the current binding; concurrent lifecycle observations keep their state and questions. */
-  recordAnswer(expected: Job, requestId: string, verifiedPending: readonly string[], resumeToken?: string): Job {
+  recordAnswer(expected: Job, requestId: string, verifiedPending: readonly string[],
+    pendingObserved: Pick<Job, 'state' | 'stateChangedAt' | 'lastRunId' | 'pendingRequestIds' | 'updatedAt'>, resumeToken?: string): Job {
     return transaction(this.#db, () => {
       const current = this.require(expected.id);
       if (this.hasProjectConflict(current.id) || current.hostId !== expected.hostId || current.threadId !== expected.threadId ||
@@ -1065,7 +1066,10 @@ export class JobStore {
         throw new GatewayError('job_state_conflict', 'The tracked project identity changed while the answer was in flight.');
       }
       if (!isTerminal(current.state)) {
-        const unchanged = JSON.stringify(current) === JSON.stringify(expected);
+        const unchanged = JSON.stringify(current) === JSON.stringify(expected) && current.state === pendingObserved.state &&
+          current.stateChangedAt === pendingObserved.stateChangedAt && current.lastRunId === pendingObserved.lastRunId &&
+          current.updatedAt === pendingObserved.updatedAt &&
+          JSON.stringify(current.pendingRequestIds) === JSON.stringify(pendingObserved.pendingRequestIds);
         const remaining = (unchanged ? verifiedPending : current.pendingRequestIds).filter((id) => id !== requestId);
         const next = unchanged && remaining.length === 0 && (current.state === 'needs_input' || current.state === 'idle') ? 'running'
           : unchanged && remaining.length > 0 && current.state === 'idle' ? 'needs_input' : current.state;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { projectGrant, setProjectAccess } from '../src/oauth/projectAccess.ts';
 import { changeThreadScopes } from '../src/oauth/threadScopes.ts';
 import { MINUTE } from '../src/time.ts';
@@ -530,5 +530,136 @@ for (const failure of ['transport', 'malformed_read'] as const) {
     assert.deepEqual(jobs.store.recentEvents(jobId, 100), events);
     h.fake.persistentStatus.delete('t3_thread_read');
     h.fake.brokenReads.delete(thread.threadId);
+  });
+}
+
+
+for (const storageFailure of [false, true]) {
+  test(`an older pending list preserves questions recorded before answer delivery (storage failure: ${storageFailure})`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const thread = h.fake.threadForJob(jobId);
+    const questions = [{ id: 'q', header: 'Synthetic', question: 'Synthetic question', options: [] }];
+    const answeredId = h.fake.askQuestion(thread.threadId, questions);
+    await h.tick();
+    const { jobs, db } = h.gw.services;
+    h.fake.holdResponses.add('t3_pending_request_list');
+    t.after(() => h.fake.releaseHeld());
+    const answer = h.agent.client.callTool({ name: 'work_respond', arguments: { jobId, requestId: answeredId, answers: {} } });
+    await h.fake.whenHeld('t3_pending_request_list');
+    const newerId = h.fake.askQuestion(thread.threadId, questions);
+    jobs.store.transition(jobId, { from: ['needs_input'], to: 'needs_input', changes: { pendingRequestIds: [answeredId, newerId] } });
+    const before = jobs.store.require(jobId);
+    const events = jobs.store.recentEvents(jobId, 100);
+    if (storageFailure) db.exec(`CREATE TRIGGER synthetic_failure BEFORE INSERT ON job_events WHEN NEW.type = 'input_answered'
+      BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`);
+    h.fake.holdResponses.delete('t3_pending_request_list');
+    h.fake.releaseHeld();
+    const result = await answer;
+    assert.equal(result.isError === true, storageFailure);
+    const after = jobs.store.require(jobId);
+    assert.equal(after.state, 'needs_input');
+    assert.deepEqual(after.pendingRequestIds, storageFailure ? [answeredId, newerId] : [newerId]);
+    assert.equal(h.fake.responses.length, 1);
+    if (storageFailure) {
+      assert.deepEqual(after, { ...before, monitoringCheckedAt: null, monitoringGeneration: before.monitoringGeneration + 1 },
+        'answer bookkeeping rolls back while retaining the pre-send monitoring wake');
+      assert.deepEqual(jobs.store.recentEvents(jobId, 100), events);
+      db.exec('DROP TRIGGER synthetic_failure');
+      await h.tick();
+      assert.deepEqual(jobs.store.require(jobId).pendingRequestIds, [newerId]);
+    }
+  });
+}
+
+async function settledIdentityFixture(t: TestContext) {
+  const h = await startJobHarness(t);
+  const jobId = (await startJob(h.agent)).jobId;
+  await h.tick();
+  const thread = h.fake.threadForJob(jobId);
+  h.fake.finishTurn(thread.threadId, 'Synthetic final reply');
+  thread.settled = true;
+  await h.tick();
+  const row = { threadId: thread.threadId, status: thread.status, settled: true,
+    latestRunId: thread.runs.at(-1)!.runId, updatedAt: thread.updatedAt };
+  return { ...h, jobId, row };
+}
+
+for (const duplicate of ['matching', 'older_shape'] as const) for (const page of ['same', 'next'] as const) {
+  test(`monitoring retains an explicit conflict before a ${duplicate} duplicate on the ${page} page`, async (t) => {
+    const h = await settledIdentityFixture(t);
+    const conflicting = { ...h.row, projectId: 'project-2' };
+    const ordinary = duplicate === 'matching' ? { ...h.row, projectId: 'project-1' } : h.row;
+    h.fake.threadListPages.set(0, { projectId: null, threads: page === 'same' ? [conflicting, ordinary] : [conflicting],
+      total: 2, nextCursor: page === 'same' ? null : 1 });
+    if (page === 'next') h.fake.threadListPages.set(1, { projectId: null, threads: [ordinary], total: 2, nextCursor: null });
+    h.fake.reads.length = 0;
+    await h.tickAfter(MINUTE);
+    assert.equal(h.gw.services.jobs.store.hasProjectConflict(h.jobId), true);
+    assert.equal(h.gw.services.jobs.store.require(h.jobId).lastErrorCode, 'thread_project_changed');
+    assert.equal(h.fake.reads.length, 0, 'a duplicate cannot force conflict proof back onto a detail read');
+  });
+}
+
+test('monitoring retains duplicate-page conflict evidence across a failed store write', async (t) => {
+  const h = await settledIdentityFixture(t);
+  const { jobs, db } = h.gw.services;
+  h.fake.threadListPages.set(0, { projectId: null, threads: [{ ...h.row, projectId: 'project-2' }], total: 2, nextCursor: 1 });
+  h.fake.threadListPages.set(1, { projectId: null, threads: [h.row], total: 2, nextCursor: null });
+  db.exec(`CREATE TRIGGER synthetic_failure BEFORE INSERT ON job_project_conflicts
+    BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END;`);
+  await h.tickAfter(MINUTE);
+  assert.equal(jobs.store.hasProjectConflict(h.jobId), false);
+  assert.equal(jobs.store.require(h.jobId).state, 'idle');
+  db.exec('DROP TRIGGER synthetic_failure');
+  h.fake.threadListPages.set(0, { projectId: null, threads: [h.row], total: 1, nextCursor: null });
+  await h.tickAfter(MINUTE);
+  assert.equal(jobs.store.hasProjectConflict(h.jobId), true, 'the later ordinary snapshot cannot erase uncommitted conflict evidence');
+});
+
+test('a newer duplicate cannot make an explicit stale conflict fresh', async (t) => {
+  const h = await settledIdentityFixture(t);
+  const { jobs } = h.gw.services;
+  h.fake.threadListPages.set(0, { projectId: null, threads: [{ ...h.row, projectId: 'project-2' }], total: 2, nextCursor: 1 });
+  h.fake.threadListPages.set(1, { projectId: null, threads: [{ ...h.row, projectId: 'project-1' }], total: 2, nextCursor: null });
+  h.fake.holdResponses.add('t3_thread_list');
+  t.after(() => h.fake.releaseHeld());
+  const tick = h.tickAfter(MINUTE);
+  await h.fake.whenHeld('t3_thread_list');
+  jobs.store.confirmMonitoring(jobs.store.require(h.jobId), h.gw.clock() + 1);
+  h.gw.clock.advance(2);
+  h.fake.holdResponses.delete('t3_thread_list');
+  h.fake.releaseHeld();
+  await tick;
+  assert.equal(jobs.store.hasProjectConflict(h.jobId), false);
+  assert.equal(jobs.store.require(h.jobId).state, 'idle');
+});
+
+for (const failure of ['unavailable', 'not_found', 'shape'] as const) for (const storageGuard of [false, true]) {
+  test(`late ${failure} watcher failure preserves terminal project diagnostics (storage guard: ${storageGuard})`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const threadId = h.fake.threadForJob(jobId).threadId;
+    const { jobs, db } = h.gw.services;
+    if (failure === 'shape') h.fake.brokenReads.add(threadId);
+    else h.fake.failuresAfterEffect.set('t3_thread_read', { code: failure, message: 'Synthetic late read failure' });
+    h.fake.holdResponses.add('t3_thread_read');
+    t.after(() => h.fake.releaseHeld());
+    const tick = h.tick();
+    await h.fake.whenHeld('t3_thread_read');
+    jobs.store.noteProjectConflict(jobId);
+    const terminal = jobs.store.require(jobId);
+    const events = jobs.store.recentEvents(jobId, 100);
+    if (storageGuard) db.exec(`CREATE TRIGGER synthetic_failure BEFORE UPDATE OF last_error_code ON jobs
+      BEGIN SELECT RAISE(ABORT, 'synthetic stale write'); END;`);
+    h.fake.holdResponses.delete('t3_thread_read');
+    h.fake.releaseHeld();
+    await tick;
+    assert.deepEqual(jobs.store.require(jobId), terminal);
+    assert.deepEqual(jobs.store.recentEvents(jobId, 100), events);
+    assert.ok(!h.gw.logs.some((line) => line.includes('jobs.host_tick_failed') || line.includes('jobs.watch_failed')));
+    if (storageGuard) db.exec('DROP TRIGGER synthetic_failure');
   });
 }

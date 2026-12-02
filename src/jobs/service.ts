@@ -1409,6 +1409,7 @@ export class JobService {
     job = await this.#validateResume(job);
     const client = this.#registry.client(job.hostId);
     const threadId = job.threadId!;
+    const pendingObserved = job; // Keep the source snapshot: later preflights must not make this list look newer.
     const pending = await client.listPendingRequests(threadId);
     job = await this.#validateResume(job);
     if (!pending.includes(input.requestId)) {
@@ -1443,7 +1444,7 @@ export class JobService {
           'T3 accepted the answer; it was delivered. Its current project identity could not be confirmed afterward, ' +
           'so local completion is unconfirmed. Do not send the answer again. Read work_status or review the thread in T3.', { cause: error });
       }
-      return this.store.recordAnswer(expected, input.requestId, pending, attempt.kind === 'held' ? attempt.token : undefined);
+      return this.store.recordAnswer(expected, input.requestId, pending, pendingObserved, attempt.kind === 'held' ? attempt.token : undefined);
     } finally { endResume(); this.wake(); }
   }
 
