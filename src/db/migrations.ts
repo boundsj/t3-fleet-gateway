@@ -586,6 +586,16 @@ ALTER TABLE webhook_health ADD COLUMN auth_rejected_status INTEGER;`,
   observed_at INTEGER NOT NULL
 ) STRICT;`,
   },
+  {
+    version: 27,
+    name: 'accepted root resumes awaiting observation',
+    // Older idle holds do not distinguish accepted work from unknown attempts. Preserve both until a fresh observation;
+    // outstanding attempt tokens remain independent and retain their existing grace handling afterward.
+    sql: `ALTER TABLE jobs ADD COLUMN workspace_resume_observation_pending INTEGER NOT NULL DEFAULT 0
+  CHECK (workspace_resume_observation_pending IN (0, 1));
+UPDATE jobs SET workspace_resume_observation_pending = 1
+  WHERE state = 'idle' AND workspace_root_key IS NOT NULL AND workspace_root_held_at IS NOT NULL;`,
+  },
 ];
 
 /**

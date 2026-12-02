@@ -816,7 +816,28 @@ describe('resume ownership of a held folder', () => {
       assert.equal(answered.state, 'idle', 'answer completion preserves the concurrent ledger observation');
       assert.equal(answered.lastErrorCode, 't3_invalid_response');
       assert.deepEqual(answered.workspaceResumeTokens, [], 'the known answer settles only its operation');
+      assert.equal(answered.workspaceResumeObservationPending, true);
       assert.notEqual(answered.workspaceRootHeldAt, null, 'completion cannot free the folder before observing the resumed state');
+      const later = store(h).reserveRoot(a.jobId, 'synthetic-later-attempt');
+      assert.equal(later.kind, 'held');
+      if (later.kind !== 'held') throw Error('No later reservation');
+      store(h).abandonResume(a.jobId, later.token);
+      assert.notEqual(holder(h, a.jobId), null, 'abandoning a later attempt cannot release an accepted resume awaiting observation');
+      h.fake.failures.set('t3_thread_send', { code: 'invalid_request', message: 'Synthetic refusal.' });
+      assert.equal((await call(h, 'work_continue', { jobId: a.jobId, message: 'Synthetic', requestId: 'refused-after-answer' })).isError, true);
+      h.fake.failures.delete('t3_thread_send');
+      assert.notEqual(holder(h, a.jobId), null, 'a refused continuation releases only its own attempt');
+      const refusedQuestion = h.fake.askQuestion(thread.threadId,
+        [{ id: 'q2', header: 'H', question: 'Which?', options: [] }]);
+      h.fake.failures.set('t3_pending_request_respond', { code: 'invalid_request', message: 'Synthetic refusal.' });
+      assert.equal((await call(h, 'work_respond', { jobId: a.jobId, requestId: refusedQuestion, answers: {} })).isError, true);
+      h.fake.failures.delete('t3_pending_request_respond');
+      thread.questions.delete(refusedQuestion);
+      assert.notEqual(holder(h, a.jobId), null, 'a refused answer releases only its own attempt');
+      assert.deepEqual(store(h).require(a.jobId).workspaceResumeTokens, []);
+      assert.equal(store(h).require(a.jobId).workspaceResumeObservationPending, true);
+      // Only unknown attempts expire by grace; known accepted work still needs a guarded observation.
+      assert.equal(store(h).releaseStaleHolds('main', h.gw.clock() + 20 * MINUTE, 10 * MINUTE), 0);
       assert.equal(store(h).require(q.jobId).state, 'queued');
       if (observed === 'idle') h.fake.finishTurn(thread.threadId, 'Done before observation');
       await h.tickAfter(2 * MINUTE);
@@ -828,6 +849,7 @@ describe('resume ownership of a held folder', () => {
         await h.tick();
       }
       assert.equal(holder(h, a.jobId), null, 'a guarded idle observation releases the completed resume hold');
+      assert.equal(store(h).require(a.jobId).workspaceResumeObservationPending, false);
       await h.tick();
       assert.equal(store(h).require(q.jobId).state, 'running');
     });

@@ -124,6 +124,8 @@ export interface Job {
    * (see `reserveRoot`). Never shown or logged.
    */
   workspaceResumeTokens: string[];
+  /** A known accepted resume still owns the folder until a guarded observation records its state. */
+  workspaceResumeObservationPending: boolean;
   /** Probes that could not reach the host for this queued job, and the earliest time of the next try (migration 12). */
   probeAttempts: number;
   probeRetryAt: number | null;
@@ -276,6 +278,7 @@ interface JobRow {
   workspace_root_key: string | null;
   workspace_root_held_at: number | null;
   workspace_resume_tokens: string;
+  workspace_resume_observation_pending?: number;
   probe_attempts: number;
   probe_retry_at: number | null;
 }
@@ -420,6 +423,7 @@ function toJob(row: JobRow): Job {
     workspaceRootKey: row.workspace_root_key,
     workspaceRootHeldAt: row.workspace_root_held_at,
     workspaceResumeTokens: parseIds(row.workspace_resume_tokens),
+    workspaceResumeObservationPending: row.workspace_resume_observation_pending === 1,
     probeAttempts: row.probe_attempts,
     probeRetryAt: row.probe_retry_at,
   };
@@ -587,7 +591,7 @@ export class JobStore {
         pendingRequestIds: [],
       }, detail });
       // Tracking has ended. This releases gateway reservations, not work independently running in T3.
-      this.#db.prepare("UPDATE jobs SET workspace_root_held_at = NULL, workspace_resume_tokens = '[]' WHERE id = ?").run(jobId);
+      this.#db.prepare("UPDATE jobs SET workspace_root_held_at = NULL, workspace_resume_tokens = '[]', workspace_resume_observation_pending = 0 WHERE id = ?").run(jobId);
       if (inserted.changes) this.#insertEvent(jobId, 'project_identity_changed', current.state, next, detail, now);
     });
   }
@@ -938,34 +942,35 @@ export class JobStore {
     transaction(this.#db, () => this.#settleResume(id, token, false));
   }
 
-  /** A known answer settles its deduplicated operation only. State changes never settle unrelated calls awaiting an answer. */
+  /** A known answer settles its operation only; if still idle it retains accepted ownership until a guarded observation. */
   settleResume(id: string, token: string): void {
     transaction(this.#db, () => this.#settleResume(id, token, true));
   }
 
-  #settleResume(id: string, token: string, success = true, retainIdleRoot = false): void {
+  #settleResume(id: string, token: string, success = true): void {
     const job = this.get(id);
     if (!job || !job.workspaceResumeTokens.includes(token)) return;
     // A known success also resolves retries of the same deduplicated T3 operation, never another follow-up.
     const operation = token.split('.')[0];
     const remaining = job.workspaceResumeTokens.filter((candidate) => success ? candidate.split('.')[0] !== operation : candidate !== token);
     const atRest = !holdsRoot(job.state, job.delegatedWork, job.delegatedUntracked);
-    if (remaining.length === 0 && atRest && !(retainIdleRoot && job.state === 'idle')) {
-      this.#db.prepare("UPDATE jobs SET workspace_root_held_at = NULL, workspace_resume_tokens = '[]' WHERE id = ?").run(id);
-    } else {
-      this.#db.prepare('UPDATE jobs SET workspace_resume_tokens = ? WHERE id = ?').run(JSON.stringify(remaining), id);
-    }
+    const awaitingObservation = job.workspaceResumeObservationPending || (success && job.state === 'idle');
+    this.#db.prepare(`UPDATE jobs SET workspace_resume_tokens = ?, workspace_resume_observation_pending = ?,
+      workspace_root_held_at = ? WHERE id = ?`).run(JSON.stringify(remaining), awaitingObservation ? 1 : 0,
+      remaining.length === 0 && atRest && !awaitingObservation ? null : job.workspaceRootHeldAt, id);
   }
 
   /**
    * Release the reservations of idle or terminal jobs on a host that nothing runs behind any more and that have held for longer than
    * `maxAgeMs`: a resume whose outcome stayed unknown and was never followed up (every attempt restarts the period). One bounded statement; a run that did
-   * start is seen by the watcher, which moves the job out of idle, and holds again by state. Returns how many were released.
+   * start is seen by the watcher, which moves the job out of idle, and holds again by state. Accepted resumes awaiting
+   * observation are independent owners and never expire through this sweep. Returns how many were released.
    */
   releaseStaleHolds(hostId: string, now: number, maxAgeMs: number): number {
     const result = this.#db
       .prepare(
         `UPDATE jobs SET workspace_root_held_at = NULL, workspace_resume_tokens = '[]' WHERE host_id = ? AND workspace_root_held_at IS NOT NULL AND workspace_root_held_at < ?
+           AND workspace_resume_observation_pending = 0
            AND state IN ('idle', ${NOT_OPEN}) AND delegated_work = '[]' AND delegated_untracked = 0`,
       )
       .run(hostId, now - maxAgeMs, ...TERMINAL_STATES);
@@ -1081,7 +1086,7 @@ export class JobStore {
       }
       // A concurrent observation can keep this job idle even though T3 accepted the answer. Settle the operation,
       // but transfer its hold only to a recorded active state or a subsequent guarded idle observation.
-      if (resumeToken !== undefined) this.#settleResume(current.id, resumeToken, true, true);
+      if (resumeToken !== undefined) this.#settleResume(current.id, resumeToken);
       return this.require(current.id);
     });
   }
@@ -1308,6 +1313,14 @@ export class JobStore {
     const moved = stateChanged || JSON.stringify(nextWork) !== JSON.stringify(current.delegatedWork) || nextUntracked !== current.delegatedUntracked;
     // A state change can belong to a sibling call. Only individual settlement (or the bounded stale sweep) ends attempts.
     const resuming = current.workspaceResumeTokens.length > 0;
+    // Accepted work owns the folder independently of later attempts. Only a guarded detail observation,
+    // a recorded active state, or terminal cleanup transfers or ends that ownership.
+    const awaitingObservation = current.workspaceResumeObservationPending &&
+      !isTerminal(nextState) && !(stateChanged && holds) && !(observedIdle && nextState === 'idle');
+    if (awaitingObservation !== current.workspaceResumeObservationPending) {
+      sets.push('workspace_resume_observation_pending = ?');
+      params.push(awaitingObservation ? 1 : 0);
+    }
     if (holds && current.workspaceRootHeldAt === null) {
       if (this.#otherHolder(current.hostId, rootKey, current.id)) {
         if (outcome && !occupiedBefore) outcome.contended = true;
@@ -1315,7 +1328,8 @@ export class JobStore {
         sets.push('workspace_root_held_at = ?');
         params.push(now);
       }
-    } else if (!holds && !resuming && current.workspaceRootHeldAt !== null && (moved || rootKey === null || (observedIdle && nextState === 'idle'))) {
+    } else if (!holds && !resuming && !awaitingObservation && current.workspaceRootHeldAt !== null &&
+        (moved || rootKey === null || (observedIdle && nextState === 'idle'))) {
       sets.push('workspace_root_held_at = NULL');
     }
     if (sets.length === 0) return false;
