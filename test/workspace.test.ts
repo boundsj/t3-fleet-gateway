@@ -795,6 +795,105 @@ describe('resume ownership of a held folder', () => {
     assert.equal(store(h).require(q.jobId).state, 'running');
   });
 
+  for (const observed of ['running', 'idle'] as const) {
+    test(`an answered resume retains its idle root hold across a diagnostic update until observed ${observed}`, async (t) => {
+      const h = await probed(t, { maxConcurrentJobs: 4 });
+      const a = await idleRoot(h);
+      const q = await waitingJob(h);
+      const thread = h.fake.threadForJob(a.jobId);
+      const requestId = h.fake.askQuestion(thread.threadId,
+        [{ id: 'q1', header: 'H', question: 'Which?', options: [{ label: 'A', description: 'a' }] }]);
+      h.fake.holdResponses.add('t3_pending_request_respond');
+      const response = h.agent.call('work_respond', { jobId: a.jobId, requestId, answers: { q1: 'A' } });
+      await h.fake.whenHeld('t3_pending_request_respond');
+      const expected = store(h).require(a.jobId);
+      store(h).transition(a.jobId, { from: ['idle'], to: 'idle', expected,
+        changes: { lastErrorCode: 't3_invalid_response', lastErrorMessage: 'Synthetic diagnostic.' } });
+      h.fake.holdResponses.delete('t3_pending_request_respond');
+      h.fake.releaseHeld();
+      await response;
+      const answered = store(h).require(a.jobId);
+      assert.equal(answered.state, 'idle', 'answer completion preserves the concurrent ledger observation');
+      assert.equal(answered.lastErrorCode, 't3_invalid_response');
+      assert.deepEqual(answered.workspaceResumeTokens, [], 'the known answer settles only its operation');
+      assert.equal(answered.workspaceResumeObservationPending, true);
+      assert.notEqual(answered.workspaceRootHeldAt, null, 'completion cannot free the folder before observing the resumed state');
+      const later = store(h).reserveRoot(a.jobId, 'synthetic-later-attempt');
+      assert.equal(later.kind, 'held');
+      if (later.kind !== 'held') throw Error('No later reservation');
+      store(h).abandonResume(a.jobId, later.token);
+      assert.notEqual(holder(h, a.jobId), null, 'abandoning a later attempt cannot release an accepted resume awaiting observation');
+      h.fake.failures.set('t3_thread_send', { code: 'invalid_request', message: 'Synthetic refusal.' });
+      assert.equal((await call(h, 'work_continue', { jobId: a.jobId, message: 'Synthetic', requestId: 'refused-after-answer' })).isError, true);
+      h.fake.failures.delete('t3_thread_send');
+      assert.notEqual(holder(h, a.jobId), null, 'a refused continuation releases only its own attempt');
+      const refusedQuestion = h.fake.askQuestion(thread.threadId,
+        [{ id: 'q2', header: 'H', question: 'Which?', options: [] }]);
+      h.fake.failures.set('t3_pending_request_respond', { code: 'invalid_request', message: 'Synthetic refusal.' });
+      assert.equal((await call(h, 'work_respond', { jobId: a.jobId, requestId: refusedQuestion, answers: {} })).isError, true);
+      h.fake.failures.delete('t3_pending_request_respond');
+      thread.questions.delete(refusedQuestion);
+      assert.notEqual(holder(h, a.jobId), null, 'a refused answer releases only its own attempt');
+      assert.deepEqual(store(h).require(a.jobId).workspaceResumeTokens, []);
+      assert.equal(store(h).require(a.jobId).workspaceResumeObservationPending, true);
+      // Only unknown attempts expire by grace; known accepted work still needs a guarded observation.
+      assert.equal(store(h).releaseStaleHolds('main', h.gw.clock() + 20 * MINUTE, 10 * MINUTE), 0);
+      assert.equal(store(h).require(q.jobId).state, 'queued');
+      if (observed === 'idle') h.fake.finishTurn(thread.threadId, 'Done before observation');
+      await h.tickAfter(2 * MINUTE);
+      if (observed === 'running') {
+        assert.equal(store(h).require(a.jobId).state, 'running');
+        assert.notEqual(holder(h, a.jobId), null, 'the observed active state takes over the hold');
+        assert.equal(store(h).require(q.jobId).state, 'queued');
+        h.fake.finishTurn(thread.threadId, 'Done after observation');
+        await h.tick();
+      }
+      assert.equal(holder(h, a.jobId), null, 'a guarded idle observation releases the completed resume hold');
+      assert.equal(store(h).require(a.jobId).workspaceResumeObservationPending, false);
+      await h.tick();
+      assert.equal(store(h).require(q.jobId).state, 'running');
+    });
+  }
+
+  for (const completionFailure of [false, true]) {
+    test(`a continuation acknowledgement owns the root hold before completion with reads unavailable (completion failure: ${completionFailure})`, async (t) => {
+      const h = await probed(t, { maxConcurrentJobs: 4 });
+      const a = await idleRoot(h);
+      const q = await waitingJob(h);
+      const thread = h.fake.threadForJob(a.jobId);
+      h.fake.holdResponses.add('t3_thread_send');
+      const sending = call(h, 'work_continue', { jobId: a.jobId, message: 'Synthetic follow-up', requestId: 'acknowledged-continuation' });
+      await h.fake.whenHeld('t3_thread_send');
+      h.fake.persistentStatus.set('t3_thread_read', 503);
+      if (completionFailure) h.gw.services.db.exec(`CREATE TRIGGER synthetic_completion_failure BEFORE INSERT ON job_events
+        WHEN NEW.type = 'state_changed' AND NEW.from_state = 'idle' AND NEW.to_state = 'running'
+        BEGIN SELECT RAISE(ABORT, 'synthetic completion failure'); END;`);
+      h.fake.holdResponses.delete('t3_thread_send');
+      h.fake.releaseHeld();
+      assert.equal((await sending).isError === true, completionFailure);
+      if (completionFailure) h.gw.services.db.exec('DROP TRIGGER synthetic_completion_failure');
+      const acknowledged = store(h).require(a.jobId);
+      assert.equal(h.fake.sends.length, 1);
+      assert.deepEqual(acknowledged.workspaceResumeTokens, []);
+      assert.equal(acknowledged.state, completionFailure ? 'idle' : 'running');
+      assert.equal(acknowledged.workspaceResumeObservationPending, completionFailure);
+      assert.notEqual(acknowledged.workspaceRootHeldAt, null);
+      const later = store(h).reserveRoot(a.jobId, 'later-refused-attempt');
+      if (later.kind === 'held') store(h).abandonResume(a.jobId, later.token);
+      await h.tickAfter(20 * MINUTE);
+      assert.notEqual(holder(h, a.jobId), null, 'stale-attempt cleanup cannot release acknowledged work');
+      assert.equal(store(h).require(q.jobId).state, 'queued');
+      h.fake.persistentStatus.delete('t3_thread_read');
+      await h.tickAfter(2 * MINUTE);
+      assert.equal(store(h).require(a.jobId).state, 'running');
+      assert.equal(store(h).require(a.jobId).workspaceResumeObservationPending, false);
+      h.fake.finishTurn(thread.threadId, 'Synthetic completion');
+      await h.tick();
+      await h.tick();
+      assert.equal(store(h).require(q.jobId).state, 'running');
+    });
+  }
+
   test('terminal state does not discard a pending attempt, and its definite settlement releases the folder', async (t) => {
     const h = await probed(t, { maxConcurrentJobs: 4 });
     const a = await idleRoot(h);

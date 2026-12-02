@@ -267,18 +267,19 @@ describe('projectless work', () => {
     assert.equal(fake.launches.length, 0);
   });
 
-  test('a launch T3 files under another project than the pin is followed, with one fixed warning', async (t) => {
+  test('a launch T3 files under another project retains its id but refuses observations and control', async (t) => {
     const { fake, gw, agent, tick } = await startJobHarness(t, scratch);
     fake.scratchProjectId = 'project-2';
     const { job } = await agent.call<{ job: ScratchJob }>('work_start', input('mismatch'));
     await tick();
-    assert.equal(await jobState(agent, job.jobId), 'running');
+    assert.equal(await jobState(agent, job.jobId), 'failed');
     assert.equal(fake.threadForJob(job.jobId).projectId, 'project-2');
     const warnings = gw.logs.map((line) => JSON.parse(line) as Record<string, unknown>).filter((entry) => entry.event === 'job.scratch_project_mismatch');
     assert.deepEqual(warnings.map(({ time: _time, ...rest }) => rest), [{ level: 'warn', event: 'job.scratch_project_mismatch', jobId: job.jobId, hostId: 'main' }]);
     fake.finishTurn(fake.threadForJob(job.jobId).threadId, 'Synthetic result');
     await tick();
-    assert.equal(await jobState(agent, job.jobId), 'idle', 'the thread is followed by id');
+    assert.equal(await jobState(agent, job.jobId), 'failed');
+    assert.equal(gw.services.jobs.store.require(job.jobId).latestMessageExcerpt, null);
     assertNotLogged(gw, ['PRIVATE_SYNTHETIC_SCRATCH_TASK']);
   });
 

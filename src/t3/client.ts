@@ -99,6 +99,20 @@ export class T3TransportError extends GatewayError {
   }
 }
 
+/** A tracked conversation no longer has the identity under which the gateway accepted it. */
+export class ThreadIdentityError extends GatewayError {
+  constructor(options?: { cause?: unknown }) {
+    super('job_state_conflict', "The thread's project identity could not be confirmed. Review the workspace change in T3.", options);
+  }
+}
+
+export type ThreadReader = Pick<T3Client, 'readThread'>;
+
+/** Bind every page and item read, without adding a field to T3's input contract. */
+export function projectReader(client: T3Client, projectId: string | null): ThreadReader {
+  return { readThread: (input) => client.readThread({ ...input, expectedProjectId: projectId }) };
+}
+
 /** Socket errors that mean the request was never sent: nothing accepted the connection. */
 const CONNECT_FAILURES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL', 'UND_ERR_CONNECT_TIMEOUT']);
 
@@ -442,7 +456,8 @@ export class T3Client {
    * `activity` every timeline item (delegated work, reasoning, tools, checkpoints); positions are shared.
    * With `itemId`, T3 returns that one item (none if it has no such item), its text from `textOffset`.
    */
-  readThread(input: {
+  async readThread(input: {
+    expectedProjectId?: string | null;
     threadId: string;
     view: 'messages' | 'activity';
     afterPosition?: number | null;
@@ -452,11 +467,15 @@ export class T3Client {
     runLimit?: number;
     maxCharsPerItem?: number;
   }): Promise<ThreadRead> {
-    const args = withoutNulls(input);
-    if (input.afterPosition !== null) return this.callTool('t3_thread_read', args, threadReadSchema, { readOnly: true });
-    args.afterPosition = FROM_START;
-    // Validated with the result, so the call (and the host's Thread read signal) fails as t3_invalid_response.
-    return this.callTool('t3_thread_read', args, fromStartReadSchema, { readOnly: true });
+    const { expectedProjectId, ...request } = input;
+    const args = withoutNulls(request);
+    if (input.afterPosition === null) args.afterPosition = FROM_START;
+    // Validate from-start semantics before any caller can consume the page.
+    const read = await this.callTool('t3_thread_read', args,
+      input.afterPosition === null ? fromStartReadSchema : threadReadSchema, { readOnly: true });
+    if (read.thread.threadId !== input.threadId || (expectedProjectId !== undefined &&
+        (expectedProjectId === null || read.thread.projectId !== expectedProjectId))) throw new ThreadIdentityError();
+    return read;
   }
 
   /** Threads in a project, newest first; omitted settled includes both shelves on current T3. Archived/deleted threads are excluded. */

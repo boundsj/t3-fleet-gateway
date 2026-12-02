@@ -46,6 +46,7 @@ function job(overrides: Partial<Job> = {}): Job {
     workspaceRootKey: null,
     workspaceRootHeldAt: null,
     workspaceResumeTokens: [],
+    workspaceResumeObservationPending: false,
     probeAttempts: 0,
     probeRetryAt: null,
     standing: false,

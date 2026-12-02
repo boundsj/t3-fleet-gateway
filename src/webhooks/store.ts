@@ -257,9 +257,10 @@ export class WebhookStore {
 
   /** Reauthorize captured payloads at replay, claim and immediately before sending. */
   #payloadAllowed(settings: SubscriptionSettings, payloadText: string, subscription: { id: string; revision: string }): boolean {
+    const payload = JSON.parse(payloadText) as { host: string; jobId?: string; type: string };
+    if (payload.jobId && this.#db.prepare('SELECT 1 FROM job_project_conflicts WHERE job_id = ?').get(payload.jobId)) return false;
     const recipients = settings.ownerClientId ? [settings.ownerClientId] : settings.clients ?? [];
     if (recipients.every((id) => this.#access(id) === undefined)) return true;
-    const payload = JSON.parse(payloadText) as { host: string; jobId?: string; type: string };
     if (payload.jobId) {
       const job = this.#db.prepare('SELECT host_id, project_alias, t3_project_id, client_id FROM jobs WHERE id = ?').get(payload.jobId);
       return !!job && this.#projectAllowed(settings, String(job.host_id), String(job.project_alias),
@@ -288,6 +289,7 @@ export class WebhookStore {
     const type = eventType(event);
     if (!type) return;
     const rows = this.#db.prepare('SELECT * FROM webhook_subscriptions').all() as unknown as SubscriptionRow[];
+    if (!rows.length || this.#db.prepare('SELECT 1 FROM job_project_conflicts WHERE job_id = ?').get(job.id)) return;
     const matches = rows.filter((row) => {
       const s = JSON.parse(row.settings) as SubscriptionSettings;
       return this.#projectAllowed(s, job.hostId, job.projectAlias, job.t3ProjectId, job.clientId) && (!s.targets || s.targets.some((t) => t.host === job.hostId && t.projectId === job.t3ProjectId)) &&

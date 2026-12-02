@@ -43,7 +43,7 @@ export function projectFilter(access: ProjectAccess, table = 'jobs'): { sql: str
     if (g.projectId !== undefined) { matches.push(`${table}.t3_project_id = ?`); params.push(g.projectId); }
     return `(${table}.host_id = ? AND (${matches.join(' OR ')}))`;
   });
-  return { sql: clauses.join(' OR ') || '0', params };
+  return { sql: `(${clauses.join(' OR ') || '0'}) AND NOT EXISTS (SELECT 1 FROM job_project_conflicts pc WHERE pc.job_id = ${table}.id)`, params };
 }
 
 /** Local operator changes apply on the next request; no token reissue or process restart. */

@@ -1,3 +1,4 @@
+import { projectReader, ThreadIdentityError } from '../t3/client.ts';
 import { allowsProject, expandProjectAccess } from '../oauth/projectAccess.ts';
 import { configuredModel, RUNTIME_MODES, runtimeModeAllowed, type GatewayConfig, type HostConfig, type ProjectConfig, type RuntimeMode } from '../config.ts';
 import { describeError, GatewayError } from '../errors.ts';
@@ -307,10 +308,12 @@ export class JobEngine {
    */
   #jobFailed(job: Job, error: unknown, event: string): void {
     if (isHostFailure(error)) throw error;
+    if (error instanceof ThreadIdentityError) { this.#options.store.noteProjectConflict(job.id); return; }
     const described = describeError(error);
     const code = error instanceof T3ToolError ? error.t3Code : described.code;
-    this.#options.store.update(job.id, { lastErrorCode: code, lastErrorMessage: described.message });
-    this.#options.logger.warn(event, { jobId: job.id, hostId: job.hostId, errorCode: code });
+    const recorded = this.#options.store.transition(job.id, { from: [job.state], to: job.state, expected: job,
+      changes: { lastErrorCode: code, lastErrorMessage: described.message } });
+    if (recorded) this.#options.logger.warn(event, { jobId: job.id, hostId: job.hostId, errorCode: code });
   }
 
   /**
@@ -621,11 +624,15 @@ export class JobEngine {
         if (isHostFailure(error)) throw error;
         return true;
       }
-      // The thread exists whichever project T3 filed it under, so the job follows it; only the warning says the pin was wrong.
+      // Retain the thread id for diagnosis; ordinary reads and control still require the pinned identity.
       if (plan.workspace.kind === 'scratch' && launched.projectId !== plan.projectId) {
         this.#options.logger.warn('job.scratch_project_mismatch', { jobId: job.id, hostId: job.hostId });
       }
       const thread = { threadId: launched.threadId, threadTitle: job.title, lastRunId: launched.runId, threadLink: threadLinkTarget(launched.link) };
+      if (launched.projectId !== plan.projectId) {
+        store.noteProjectConflict(job.id, thread);
+        return true;
+      }
       await this.#attach(job.id, thread, 'launched', null);
       return true;
     } finally {
@@ -728,6 +735,7 @@ export class JobEngine {
     // T3 lists unsettled threads unless asked for settled ones, and a job's thread may be settled already.
     for (const settled of [false, true]) {
       const listed = await client.listThreads({ projectId, titleContains: marker, limit: 10, ...(settled ? { settled } : {}) });
+      if (listed.projectId !== projectId) continue;
       const byTitle = listed.threads.filter((thread) => carriesMarker(thread.title)).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
       if (byTitle) return foundThread(byTitle);
     }
@@ -740,7 +748,7 @@ export class JobEngine {
         if (error instanceof T3ToolError) continue;
         throw error;
       }
-      if (carriesMarker(thread.title)) return foundThread(thread);
+      if (thread.projectId === projectId && carriesMarker(thread.title)) return foundThread(thread);
     }
     return undefined;
   }
@@ -775,6 +783,7 @@ export class JobEngine {
 
   async #observeJob(job: Job, threadId: string, prBudget: { remaining: number }): Promise<void> {
     const { store, registry, logger, clock } = this.#options;
+    if (store.hasProjectConflict(job.id)) throw new ThreadIdentityError();
     const client = registry.client(job.hostId);
     let read: ThreadRead;
     let questions: string[];
@@ -787,28 +796,35 @@ export class JobEngine {
       activity = await this.#readActivity(job, threadId);
     } catch (error) {
       if (!(error instanceof T3ToolError)) throw error;
-      logger.warn('jobs.watch_failed', { jobId: job.id, hostId: job.hostId, errorCode: error.t3Code });
+      let recorded: Job | undefined;
       if (/not_found/.test(error.t3Code)) {
-        store.transition(job.id, {
-          from: [job.state],
+        recorded = store.transition(job.id, {
+          from: [job.state], expected: job,
           to: job.state === 'cancel_requested' ? 'cancelled' : 'failed',
           changes: { lastErrorCode: 'thread_missing', lastErrorMessage: `T3 no longer has the job's thread (${error.t3Code}).` },
           detail: { reason: 'thread_missing', code: error.t3Code },
         });
       } else {
-        store.update(job.id, { lastErrorCode: error.t3Code, lastErrorMessage: error.message });
+        recorded = store.transition(job.id, { from: [job.state], to: job.state, expected: job,
+          changes: { lastErrorCode: error.t3Code, lastErrorMessage: error.message } });
       }
+      if (recorded) logger.warn('jobs.watch_failed', { jobId: job.id, hostId: job.hostId, errorCode: error.t3Code });
       return;
     }
     // Optional metadata must never change host health or suppress normal state observation.
     const prChanges: JobChanges = {};
     let prEvents: ReturnType<typeof pullRequestEvents> = [];
+    let separatePrRead = false;
     const attempted = this.#prAttempted.get(job.id) ?? job.pullRequestsCheckedAt;
     if (prBudget.remaining > 0 && (attempted === null || clock() - attempted >= MINUTE)) {
       this.#prAttempted.set(job.id, clock());
       prBudget.remaining--;
       try {
-        const value = completeInlinePullRequests(read.thread) ?? (await client.listThreadPullRequests(threadId)).pullRequests;
+        let value = completeInlinePullRequests(read.thread);
+        if (value === undefined) {
+          separatePrRead = true;
+          value = (await client.listThreadPullRequests(threadId)).pullRequests;
+        }
         // The tracked list (bounded), or null when the answer holds nothing readable: unknown, so the last snapshot and its freshness stay.
         const prs = readPullRequests(value);
         if (prs !== null) {
@@ -817,6 +833,10 @@ export class JobEngine {
           prEvents = pullRequestEvents(job.pullRequests, prs);
         }
       } catch { /* Missing tool, malformed output or transport error: retain the last known snapshot. */ }
+    }
+    // Pending requests precede the bound activity read. Only a later, separate PR read needs another confirmation.
+    if (separatePrRead) {
+      await projectReader(client, job.t3ProjectId).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
     }
     const seen = observe(job, read, questions, activity);
     // A later turn may start and finish entirely between idle polls. A repeated failed snapshot
@@ -863,6 +883,7 @@ export class JobEngine {
     if (seen.state === job.state) {
       if (!store.transition(job.id, {
         from: [job.state], to: job.state, expected: job, changes,
+        observedIdle: seen.state === 'idle',
         turnRunId: read.thread.activeRunId ?? read.thread.latestRunId,
         events: [
           ...prEvents,
@@ -883,6 +904,7 @@ export class JobEngine {
       to: seen.state,
       expected: job,
       turnRunId: read.thread.activeRunId ?? read.thread.latestRunId,
+      observedIdle: seen.state === 'idle',
       changes,
       events: [...prEvents, ...recoveryEvents],
       detail: { reason: seen.reason, ...(seen.errorCode ? { code: seen.errorCode } : {}) },
@@ -891,7 +913,7 @@ export class JobEngine {
 
   /** Read the thread's state and every message after the job's read position (messages view, bounded). */
   async #readNew(job: Job, threadId: string): Promise<ThreadRead> {
-    const client = this.#options.registry.client(job.hostId);
+    const client = projectReader(this.#options.registry.client(job.hostId), job.t3ProjectId);
     let afterPosition = job.readPosition;
     let read: ThreadRead | undefined;
     const items: ThreadRead['items'] = [];
@@ -919,7 +941,7 @@ export class JobEngine {
    * (adopted before the gateway kept one) is scanned as at adoption, from its read position.
    */
   async #readActivity(job: Job, threadId: string): Promise<ActivityRead> {
-    const client = this.#options.registry.client(job.hostId);
+    const client = projectReader(this.#options.registry.client(job.hostId), job.t3ProjectId);
     const activity =
       job.standing && job.activityPosition === null
         ? await scanActivity(client, threadId, job.readPosition)
@@ -964,8 +986,14 @@ export class JobEngine {
   /** Deliver (or re-deliver) a cancel_requested job's interrupt for one run. T3 deduplicates repeats per run. */
   async #interrupt(jobId: string, hostId: string, thread: { threadId: string; runId: string | null }, registry: HostRegistry): Promise<void> {
     try {
+      const job = this.#options.store.require(jobId);
+      if (this.#options.store.hasProjectConflict(jobId)) throw new ThreadIdentityError();
+      await projectReader(registry.client(hostId), job.t3ProjectId).readThread({
+        threadId: thread.threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
+      });
       await deliverInterrupt(this.#options.store, registry.client(hostId), jobId, thread);
     } catch (error) {
+      if (error instanceof ThreadIdentityError) this.#options.store.noteProjectConflict(jobId);
       // Tried again on the next tick while the job is still cancel_requested and its thread active.
       if (isHostFailure(error)) throw error;
       this.#options.logger.warn('jobs.interrupt_failed', { jobId, hostId, errorCode: error instanceof T3ToolError ? error.t3Code : describeError(error).code });

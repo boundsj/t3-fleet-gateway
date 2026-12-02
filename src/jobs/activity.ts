@@ -1,4 +1,4 @@
-import type { T3Client } from '../t3/client.ts';
+import type { ThreadReader } from '../t3/client.ts';
 import type { ThreadItem } from '../t3/schemas.ts';
 import { isDelegatedWorkActive, type ActivityRead, type DelegatedTask } from './derive.ts';
 
@@ -21,7 +21,7 @@ export const SCAN_TAIL_PAGES = 15;
 /** Pages read per tick to re-read followed tasks the activity position has moved past. */
 const MAX_REFRESH_PAGES = 5;
 
-function readPage(client: T3Client, threadId: string, afterPosition: number | null) {
+function readPage(client: ThreadReader, threadId: string, afterPosition: number | null) {
   return client.readThread({ threadId, view: 'activity', afterPosition, limit: PAGE_SIZE, runLimit: 1, maxCharsPerItem: ITEM_CHARS });
 }
 
@@ -29,7 +29,7 @@ function readPage(client: T3Client, threadId: string, afterPosition: number | nu
  * Read forward up to MAX_ACTIVITY_PAGES. Active tasks do not hold the cursor back;
  * refreshDelegated follows them by item id.
  */
-export async function readActivity(client: T3Client, threadId: string, afterPosition: number | null): Promise<ActivityRead> {
+export async function readActivity(client: ThreadReader, threadId: string, afterPosition: number | null): Promise<ActivityRead> {
   const items: ThreadItem[] = [];
   let position = afterPosition;
   let complete = false;
@@ -52,7 +52,7 @@ export async function readActivity(client: T3Client, threadId: string, afterPosi
  * work in PAGE_SIZE-position windows. SCAN_TAIL_PAGES caps forward reads, reserving at least five
  * of SCAN_PAGES for lookback. Older tasks can be missed; an unfinished tail is caught up by the watcher.
  */
-export async function scanActivity(client: T3Client, threadId: string, anchor: number | null): Promise<ActivityRead> {
+export async function scanActivity(client: ThreadReader, threadId: string, anchor: number | null): Promise<ActivityRead> {
   const items: ThreadItem[] = [];
   let pages = 0;
   let position = anchor;
@@ -87,7 +87,7 @@ export async function scanActivity(client: T3Client, threadId: string, anchor: n
  * Nearby tasks share a read. Missing items become null; tasks beyond MAX_REFRESH_PAGES stay unchanged.
  */
 export async function refreshDelegated(
-  client: T3Client,
+  client: ThreadReader,
   threadId: string,
   tasks: readonly DelegatedTask[],
   read: readonly ThreadItem[],

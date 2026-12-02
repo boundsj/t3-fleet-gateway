@@ -87,6 +87,7 @@ test('a detailed observation held across a send cannot put the job back to sleep
   h.fake.holdResponses.add('t3_thread_read');
   const tick = h.tickAfter(MINUTE);
   await h.fake.whenHeld('t3_thread_read');
+  h.fake.holdResponses.delete('t3_thread_read'); // New control preflight can complete while the older observation stays held.
   await h.agent.call('work_continue', { jobId: h.job().id, message: 'Synthetic new turn', requestId: 'race' });
   h.fake.holdResponses.delete('t3_thread_read');
   h.fake.releaseHeld();

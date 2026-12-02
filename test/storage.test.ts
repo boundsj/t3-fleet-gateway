@@ -74,6 +74,7 @@ describe('database', () => {
       'idempotency_keys',
       'job_events',
       'job_launch_attachments',
+      'job_project_conflicts',
       'job_turns',
       'jobs',
       'oauth_clients',
@@ -136,11 +137,11 @@ describe('database', () => {
     const db = openDatabase(path);
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 25);
+    assert.equal(SCHEMA_VERSION, 27);
     const after = db.prepare('SELECT * FROM jobs ORDER BY rowid').all() as Record<string, unknown>[];
     assert.deepEqual(
       after.map(
-        ({ standing, delegated_work, activity_position, delegated_untracked, delegated_untracked_run_id, delegated_ended_at, latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest }) =>
+        ({ standing, delegated_work, activity_position, delegated_untracked, delegated_untracked_run_id, delegated_ended_at, latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest }) =>
           rest,
       ),
       before,
@@ -234,7 +235,7 @@ CREATE TABLE jobs (
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
     const after = (db.prepare('SELECT * FROM jobs').all() as Record<string, unknown>[]).map(
-      ({ activity_position, delegated_untracked, delegated_untracked_run_id, delegated_ended_at, latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest }) => [activity_position, rest],
+      ({ activity_position, delegated_untracked, delegated_untracked_run_id, delegated_ended_at, latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest }) => [activity_position, rest],
     );
     assert.deepEqual(after, before.map((row) => [null, row]), 'existing jobs keep every column and have no activity position yet');
     const store = new JobStore(db, () => 1_000, silentLogger);
@@ -268,7 +269,7 @@ CREATE TABLE jobs (
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
     const after = (db.prepare('SELECT * FROM jobs').all() as Record<string, unknown>[]).map(
-      ({ delegated_untracked, delegated_untracked_run_id, delegated_ended_at, latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest }) => [[delegated_untracked, delegated_untracked_run_id, delegated_ended_at], rest],
+      ({ delegated_untracked, delegated_untracked_run_id, delegated_ended_at, latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest }) => [[delegated_untracked, delegated_untracked_run_id, delegated_ended_at], rest],
     );
     assert.deepEqual(after, before.map((row) => [[0, null, null], row]), 'existing jobs keep every column, with nothing untracked or ended');
     const store = new JobStore(db, () => 1_000, silentLogger);
@@ -306,7 +307,7 @@ CREATE TABLE jobs (
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
     const after = (db.prepare('SELECT * FROM jobs ORDER BY rowid').all() as Record<string, unknown>[]).map(
-      ({ latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest }) => [latest_message_truncated, rest],
+      ({ latest_message_truncated, launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest }) => [latest_message_truncated, rest],
     );
     assert.deepEqual(after, before.map((row, index) => [[0, 1, 1, 0][index], row]), 'existing jobs keep every column; excerpts at the bound are cut');
     const store = new JobStore(db, () => 1_000, silentLogger);
@@ -350,7 +351,7 @@ CREATE TABLE jobs (
     assert.deepEqual(
       tables.map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map((row) => {
         // Migration 8 adds launch_spec to jobs, NULL for every existing row.
-        const { launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest } = { ...row } as Record<string, unknown>;
+        const { launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest } = { ...row } as Record<string, unknown>;
         if (table === 'jobs') assert.equal(launch_spec, null);
         return table === 'jobs' ? rest : { ...row };
       })),
@@ -408,7 +409,7 @@ CREATE TABLE jobs (
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
     assert.deepEqual(tables.map((table) => rowsWithoutV12(db, table)), before);
-    const jobs = (db.prepare('SELECT * FROM jobs ORDER BY rowid').all() as Record<string, unknown>[]).map(({ launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest }) => [launch_spec, rest]);
+    const jobs = (db.prepare('SELECT * FROM jobs ORDER BY rowid').all() as Record<string, unknown>[]).map(({ launch_spec, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at, pull_requests, pull_requests_checked_at, origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest }) => [launch_spec, rest]);
     assert.deepEqual(jobs, jobsBefore.map((row) => [null, row]), 'existing jobs keep every column and have no launch spec');
     const store = new JobStore(db, () => 1_000, silentLogger);
     assert.deepEqual([store.require('jobqueue001').launchSpec, store.require('jobstand001').launchSpec, store.require('jobstand001').standing], [null, null, true]);
@@ -565,7 +566,7 @@ CREATE TABLE jobs (
     const db = openDatabase(path);
     t.after(() => db.close());
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 25);
+    assert.equal(SCHEMA_VERSION, 27);
     assert.deepEqual(['jobs', 'job_events', 'idempotency_keys'].map((table) => rowsWithoutV12(db, table)), before, 'no existing column changes');
     const added = db.prepare('SELECT workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens, probe_attempts, probe_retry_at FROM jobs ORDER BY rowid').all().map((row) => ({ ...row }));
     assert.deepEqual(added, Array(2).fill({ workspace_kind: null, workspace_root_key: null, workspace_root_held_at: null, workspace_resume_tokens: '[]', probe_attempts: 0, probe_retry_at: null }));
@@ -580,7 +581,7 @@ CREATE TABLE jobs (
     db.prepare("UPDATE jobs SET host_id = 'other' WHERE id = 'legacy0002'").run();
     hold('legacy0002', 'folder-a');
     assert.throws(() => db.prepare("UPDATE jobs SET workspace_kind = 'checkout' WHERE id = 'legacy0001'").run(), /CHECK/);
-    assert.throws(() => migrate(db, MIGRATIONS.slice(0, 11)), /schema version 25 is newer than this build supports \(11\)/);
+    assert.throws(() => migrate(db, MIGRATIONS.slice(0, 11)), /schema version 27 is newer than this build supports \(11\)/);
     assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     const fresh = openDatabase(join(tempDir(t), 'fresh.db'));
     t.after(() => fresh.close());
@@ -776,7 +777,7 @@ INSERT INTO jobs (id, client_id, request_id, project_alias, host_id, state, task
   migrate(db);
   assert.deepEqual(tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all()), before);
   const after = db.prepare('SELECT * FROM jobs ORDER BY id').all();
-  assert.deepEqual(after.map(({ origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest }) => rest), jobs);
+  assert.deepEqual(after.map(({ origin, adopted_by, adopted_at, monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest }) => rest), jobs);
   assert.deepEqual(after.map((row) => [row.origin, row.adopted_by, row.adopted_at]), [['gateway', null, null], ['standing', 'operator', 3]]);
   assert.deepEqual(db.prepare('SELECT * FROM client_thread_scopes').all(), []);
   assert.deepEqual(db.prepare('SELECT * FROM operator_scope_events').all(), []);
@@ -820,7 +821,7 @@ test('migration 17 preserves populated version 16 jobs and adds private queued a
     created_at, updated_at, state_changed_at) VALUES ('legacyatt1', 'c', 'r', 'pilot', 'main', 'queued', 'Synthetic', 'Synthetic', 'b', 'auto', 1, 2, 2)`);
   const before = db.prepare('SELECT * FROM jobs').get()!;
   migrate(db);
-  const { monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest } = db.prepare('SELECT * FROM jobs').get()!;
+  const { monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest } = db.prepare('SELECT * FROM jobs').get()!;
   assert.deepEqual(rest, { ...before });
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM job_launch_attachments').get()!.n, 0);
   assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
@@ -844,7 +845,7 @@ test('migration 23 preserves populated version 22 jobs and requires fresh eviden
   const tables = ['job_events', 'idempotency_keys'];
   const history = tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all());
   migrate(db);
-  const { monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, ...rest } =
+  const { monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation, workspace_resume_observation_pending, ...rest } =
     db.prepare('SELECT * FROM jobs').get()!;
   assert.deepEqual(rest, { ...before });
   assert.deepEqual([monitoring_settled_at, monitoring_updated_at, monitoring_checked_at, monitoring_generation], [null, null, null, 0]);
@@ -864,7 +865,8 @@ test('migration 24 adds an empty private staged attachment table to a populated 
   const tables = ['jobs', 'job_launch_attachments', 'idempotency_keys'];
   const before = tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all());
   migrate(db);
-  assert.deepEqual(tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all()), before);
+  assert.deepEqual(tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all()
+    .map(({ workspace_resume_observation_pending, ...row }) => Object.assign(Object.create(null), row))), before);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM staged_attachments').get()!.n, 0);
   assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
   assert.throws(() => migrate(db, MIGRATIONS.slice(0, 23)), /newer than this build supports/);
@@ -903,4 +905,143 @@ test('migration 20 gives existing bearer tokens safe IDs without changing their 
   assert.equal(metadata.last_used_at, null);
   assert.deepEqual(db.prepare('SELECT * FROM operator_token_calls').all(), []);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+
+test('migration 26 preserves a populated version 25 ledger and starts with no project conflicts', (t) => {
+  const db = new DatabaseSync(join(tempDir(t), 'project-conflicts.db'));
+  t.after(() => db.close());
+  migrate(db, MIGRATIONS.slice(0, 25));
+  db.exec(`INSERT INTO jobs (id, client_id, request_id, project_alias, host_id, state, task, title, branch, runtime_mode,
+    created_at, updated_at, state_changed_at, t3_project_id, t3_thread_id, latest_message_excerpt)
+    VALUES ('history001', 'c', 'r', 'pilot', 'main', 'idle', 'Synthetic', 'Synthetic', 'b', 'auto', 1, 2, 2,
+      'project-1', 'thread-a', 'Synthetic reply');
+    INSERT INTO job_events (job_id, type, from_state, to_state, created_at)
+      VALUES ('history001', 'turn_finished', 'running', 'idle', 3);`);
+  const before = ['jobs', 'job_events'].map((table) => db.prepare(`SELECT * FROM ${table}`).all());
+  migrate(db);
+  assert.deepEqual(['jobs', 'job_events'].map((table) => db.prepare(`SELECT * FROM ${table}`).all().map(({ workspace_resume_observation_pending, ...row }) => Object.assign(Object.create(null), row))), before);
+  assert.deepEqual(db.prepare('SELECT * FROM job_project_conflicts').all(), []);
+  const store = new JobStore(db, () => 100, silentLogger);
+  db.exec(`CREATE TRIGGER synthetic_event_failure BEFORE INSERT ON job_events BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;`);
+  assert.throws(() => store.noteProjectConflict('history001'), /synthetic failure/);
+  assert.equal(store.hasProjectConflict('history001'), false, 'the marker rolls back with the transition and event');
+  assert.equal(store.require('history001').state, 'idle');
+  db.exec('DROP TRIGGER synthetic_event_failure');
+  store.noteProjectConflict('history001');
+  store.noteProjectConflict('history001');
+  assert.equal(store.require('history001').state, 'failed');
+  assert.equal(store.recentEvents('history001', 100).filter((event) => event.type === 'project_identity_changed').length, 1);
+  assert.equal(new JobStore(db, () => 200, silentLogger).hasProjectConflict('history001'), true);
+  assert.equal(db.prepare('SELECT observed_at FROM job_project_conflicts').get()!.observed_at, 100);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.throws(() => migrate(db, MIGRATIONS.slice(0, 25)), /newer than this build supports/);
+});
+
+test('migration 27 preserves version 26 data and retains idle root holds awaiting observation', (t) => {
+  const db = new DatabaseSync(join(tempDir(t), 'resume-observation.db'));
+  t.after(() => db.close());
+  migrate(db, MIGRATIONS.slice(0, 26));
+  for (const [id, state, tokens, held] of [
+    ['accepted', 'idle', '[]', 10], ['unknown', 'idle', '["synthetic-attempt"]', 10],
+    ['active', 'running', '[]', 10], ['free', 'idle', '[]', null],
+  ] as const) {
+    db.prepare(`INSERT INTO jobs (id, client_id, request_id, project_alias, host_id, state, task, title, branch, runtime_mode,
+      created_at, updated_at, state_changed_at, workspace_kind, workspace_root_key, workspace_root_held_at, workspace_resume_tokens)
+      VALUES (?, 'c', ?, 'pilot', 'main', ?, 'Synthetic', 'Synthetic', 'b', 'auto', 1, 2, 2, 'root', ?, ?, ?)`)
+      .run(id, id, state, id, held, tokens);
+  }
+  const before = db.prepare('SELECT * FROM jobs ORDER BY id').all();
+  migrate(db);
+  const after = db.prepare('SELECT * FROM jobs ORDER BY id').all();
+  assert.deepEqual(after.map(({ workspace_resume_observation_pending, ...row }) => Object.assign(Object.create(null), row)), before);
+  assert.deepEqual(after.map((row) => [row.id, row.workspace_resume_observation_pending]),
+    [['accepted', 1], ['active', 0], ['free', 0], ['unknown', 1]]);
+  assert.throws(() => migrate(db, MIGRATIONS.slice(0, 26)), /newer than this build supports/);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+for (const resolution of ['idle', 'running', 'continued', 'reconciled', 'cancelled', 'released', 'failed', 'project_conflict'] as const) {
+  test(`accepted root ownership survives restart and later abandonment until ${resolution} resolves it`, (t) => {
+    const path = join(tempDir(t), 'resume-lifecycle.db');
+    let db = openDatabase(path);
+    t.after(() => db.close());
+    let store = new JobStore(db, () => 100, silentLogger);
+    store.create({ id: 'resumejob', clientId: 'c', requestId: 'r', inputHash: 'h', projectAlias: 'pilot', hostId: 'main',
+      task: 'Synthetic', title: 'Synthetic', branch: 'b', runtimeMode: 'auto', t3ProjectId: 'project-1' });
+    store.transition('resumejob', { from: ['queued'], to: 'idle', changes: {
+      threadId: 'thread-a', workspaceKind: 'root', workspaceRootKey: 'synthetic-folder',
+    } });
+    const accepted = store.reserveRoot('resumejob', 'accepted-operation');
+    assert.equal(accepted.kind, 'held');
+    if (accepted.kind !== 'held') throw Error('No reservation');
+    store.settleResume('resumejob', accepted.token);
+    assert.equal(store.require('resumejob').workspaceResumeObservationPending, true);
+    db.close();
+    db = openDatabase(path);
+    store = new JobStore(db, () => 200, silentLogger);
+    assert.equal(store.require('resumejob').workspaceResumeObservationPending, true, 'accepted ownership is durable');
+    const later = store.reserveRoot('resumejob', 'later-operation');
+    if (later.kind !== 'held') throw Error('No later reservation');
+    store.abandonResume('resumejob', later.token);
+    assert.notEqual(store.require('resumejob').workspaceRootHeldAt, null);
+    assert.equal(store.releaseStaleHolds('main', 100_000, 100), 0, 'accepted work is not an unknown attempt');
+    const stale = store.require('resumejob');
+    store.update('resumejob', { lastErrorCode: 't3_invalid_response', lastErrorMessage: 'Synthetic diagnostic.' });
+    assert.equal(store.transition('resumejob', { from: ['idle'], to: 'idle', expected: stale, observedIdle: true }), undefined);
+    assert.equal(store.require('resumejob').workspaceResumeObservationPending, true, 'a stale observation cannot resolve the hold');
+    const current = store.require('resumejob');
+    if (resolution === 'project_conflict') store.noteProjectConflict('resumejob');
+    else if (resolution === 'continued') {
+      store.claimIdempotencyKey('c', 'work_continue', 'next', { jobId: 'resumejob', inputHash: 'synthetic' });
+      const next = store.reserveRoot('resumejob', 'continued-operation');
+      if (next.kind !== 'held') throw Error('No continuation reservation');
+      store.recordSend('resumejob', { runId: 'run-next', delivery: 'started' }, 'c', 'next', next.token);
+    } else if (resolution === 'reconciled') {
+      store.transition('resumejob', { from: ['idle'], to: 'unknown', expected: current });
+      store.transition('resumejob', { from: ['unknown'], to: 'running', changes: { lastRunId: 'run-found' } });
+    } else store.transition('resumejob', { from: ['idle'], to: resolution, expected: current, observedIdle: resolution === 'idle' });
+    const resolved = store.require('resumejob');
+    assert.equal(resolved.workspaceResumeObservationPending, false);
+    assert.deepEqual(resolved.workspaceResumeTokens, []);
+    assert.equal(resolved.workspaceRootHeldAt === null, !['running', 'continued', 'reconciled'].includes(resolution));
+  });
+}
+
+test('answer completion commits accepted ownership atomically and an idle observation preserves unknown siblings', (t) => {
+  const db = openDatabase(join(tempDir(t), 'answer-ownership.db'));
+  t.after(() => db.close());
+  const store = new JobStore(db, () => 100, silentLogger);
+  store.create({ id: 'answerjob', clientId: 'c', requestId: 'r', inputHash: 'h', projectAlias: 'pilot', hostId: 'main',
+    task: 'Synthetic', title: 'Synthetic', branch: 'b', runtimeMode: 'auto', t3ProjectId: 'project-1' });
+  store.transition('answerjob', { from: ['queued'], to: 'idle', changes: {
+    threadId: 'thread-a', workspaceKind: 'root', workspaceRootKey: 'synthetic-folder',
+  } });
+  const observed = store.require('answerjob');
+  const accepted = store.reserveRoot('answerjob', 'answered');
+  if (accepted.kind !== 'held') throw Error('No answer reservation');
+  const expected = store.require('answerjob');
+  const unknown = store.reserveRoot('answerjob', 'unknown-sibling');
+  if (unknown.kind !== 'held') throw Error('No sibling reservation');
+  const before = store.require('answerjob');
+  const events = store.recentEvents('answerjob', 100);
+  db.exec(`CREATE TRIGGER synthetic_hold_failure BEFORE UPDATE OF workspace_resume_observation_pending ON jobs
+    WHEN NEW.workspace_resume_observation_pending = 1 BEGIN SELECT RAISE(ABORT, 'synthetic hold failure'); END;`);
+  assert.throws(() => store.recordAnswer(expected, 'question-a', ['question-a'], observed, accepted.token), /synthetic hold failure/);
+  assert.deepEqual(store.require('answerjob'), before, 'a failed ownership write preserves both attempt tokens');
+  assert.deepEqual(store.recentEvents('answerjob', 100), events, 'answer event rolls back with ownership');
+  db.exec('DROP TRIGGER synthetic_hold_failure');
+  store.recordAnswer(expected, 'question-a', ['question-a'], observed, accepted.token);
+  const completed = store.require('answerjob');
+  assert.equal(completed.workspaceResumeObservationPending, true);
+  assert.deepEqual(completed.workspaceResumeTokens, [unknown.token]);
+  store.transition('answerjob', { from: ['idle'], to: 'idle', expected: completed, observedIdle: true });
+  const idle = store.require('answerjob');
+  assert.equal(idle.workspaceResumeObservationPending, false);
+  assert.deepEqual(idle.workspaceResumeTokens, [unknown.token]);
+  assert.notEqual(idle.workspaceRootHeldAt, null, 'confirmed idle resolves accepted ownership, not a separate unknown send');
+  store.transition('answerjob', { from: ['idle'], to: 'cancelled', expected: idle });
+  assert.notEqual(store.require('answerjob').workspaceRootHeldAt, null, 'terminal cleanup still preserves the unknown attempt');
+  store.abandonResume('answerjob', unknown.token);
+  assert.equal(store.require('answerjob').workspaceRootHeldAt, null);
 });

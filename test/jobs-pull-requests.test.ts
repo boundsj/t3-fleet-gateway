@@ -105,9 +105,10 @@ test('a read from the start is not a first page: only the count comes inline, an
     fake.pullRequests.set(threadId, all);
     gw.services.jobs.store.update(job.jobId, { readPosition: null });
     const lookups = fake.calls.filter((name) => name === 'list_thread_pull_requests').length;
+    const readsBefore = fake.reads.length;
     await tickAfter(60_001);
     // T3 inlines links only on a read with no cursor; the watcher's first read sends afterPosition -1.
-    assert.equal(fake.reads.filter((read) => read.view === 'messages').at(-1)?.afterPosition, -1);
+    assert.equal(fake.reads.slice(readsBefore).find((read) => read.view === 'messages')?.afterPosition, -1);
     assert.equal(fake.calls.filter((name) => name === 'list_thread_pull_requests').length, lookups + 1);
     assert.deepEqual(gw.services.jobs.store.require(job.jobId).pullRequests, all);
   }
