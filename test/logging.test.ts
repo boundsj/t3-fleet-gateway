@@ -220,8 +220,7 @@ test('scratch work leaks no task, title, T3 project name or catalog content thro
   assert.equal((await agent.callError('work_start', { target: { host: 'main' }, task: `${content.task} changed`, requestId: 'selected', modelSelection: selection })).code, 'request_id_conflict');
 
   for (const { job } of [selected, byId, mismatched, drifted, lost]) {
-    if (job.jobId === mismatched.job.jobId) await agent.callError('work_status', { jobId: job.jobId });
-    else await agent.call('work_status', { jobId: job.jobId });
+    await agent.call('work_status', { jobId: job.jobId });
   }
   await agent.call('work_feed', {});
   await agent.call('work_list', {});

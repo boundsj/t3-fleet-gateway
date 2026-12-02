@@ -572,7 +572,21 @@ export class JobStore {
 
   /** A mismatch invalidates cached identity evidence permanently; it never grants the destination project. */
   noteProjectConflict(jobId: string): void {
-    this.#db.prepare('INSERT OR IGNORE INTO job_project_conflicts (job_id, observed_at) VALUES (?, ?)').run(jobId, this.#clock());
+    transaction(this.#db, () => {
+      const current = this.require(jobId);
+      const now = this.#clock();
+      const inserted = this.#db.prepare('INSERT OR IGNORE INTO job_project_conflicts (job_id, observed_at) VALUES (?, ?)').run(jobId, now);
+      const next = isTerminal(current.state) ? current.state : 'failed';
+      const detail = { reason: 'thread_project_changed', code: 'thread_project_changed' };
+      this.#transition(jobId, { from: [current.state], to: next, changes: {
+        lastErrorCode: 'thread_project_changed',
+        lastErrorMessage: 'The thread changed project. Gateway tracking ended; review its workspace in T3. No stop was sent.',
+        pendingRequestIds: [],
+      }, detail });
+      // Tracking has ended. This releases gateway reservations, not work independently running in T3.
+      this.#db.prepare("UPDATE jobs SET workspace_root_held_at = NULL, workspace_resume_tokens = '[]' WHERE id = ?").run(jobId);
+      if (inserted.changes) this.#insertEvent(jobId, 'project_identity_changed', current.state, next, detail, now);
+    });
   }
 
   hasProjectConflict(jobId: string): boolean {

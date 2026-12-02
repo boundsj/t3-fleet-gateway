@@ -48,7 +48,7 @@ export const STATE_MEANINGS: Record<JobState, string> = {
   cancelled: 'Stopped by work_cancel. Terminal.',
   released:
     'A standing job the operator stopped tracking (t3-fleet-gateway jobs release). The T3 thread itself was not touched. Terminal.',
-  failed: 'The job could not start or its thread is missing. Terminal; see lastError. Worker turn failures are idle and can be continued.',
+  failed: 'The job could not start, its thread is missing, or tracking ended after a project identity change. Terminal; see lastError. Worker turn failures are idle and can be continued.',
   unknown:
     'The gateway cannot tell yet whether the launch happened (for example the response was lost). It is checking T3; do not start a duplicate yet.',
 };

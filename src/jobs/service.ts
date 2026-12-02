@@ -834,7 +834,7 @@ export class JobService {
 
   /** One job with its recent events and, read live from T3, the questions it waits on. */
   async status(caller: Caller, jobId: string, pendingRequestId?: string): Promise<JobDetail> {
-    const job = this.#jobFor(caller, jobId, 'read');
+    let job = this.#jobFor(caller, jobId, 'read');
     if (pendingRequestId !== undefined && !job.pendingRequestIds.includes(pendingRequestId)) {
       throw new GatewayError('not_found', 'That request is not pending on this job. Read work_status without pendingRequestId for the current list.');
     }
@@ -849,7 +849,10 @@ export class JobService {
         identityConfirmed = true;
         settlement = { settled: read.thread.settled ?? null, settledAt: read.thread.settledAt ?? null };
       } catch (error) {
-        if (error instanceof ThreadIdentityError) throw error;
+        if (error instanceof ThreadIdentityError) {
+          if (this.projectAccess(caller) !== undefined) projectDenied();
+          job = this.store.require(jobId);
+        }
         // A host that cannot answer leaves settlement unknown; ledger status remains available.
       }
     }
@@ -863,9 +866,18 @@ export class JobService {
       }),
     );
     if (pendingRequests.some((request) => request.questions !== null)) {
-      await this.#identityReader(job).readThread({
-        threadId: job.threadId!, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
-      });
+      try {
+        await this.#identityReader(job).readThread({
+          threadId: job.threadId!, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1,
+        });
+      } catch (error) {
+        if (error instanceof ThreadIdentityError) {
+          if (this.projectAccess(caller) !== undefined) projectDenied();
+          job = this.store.require(jobId);
+        }
+        settlement = { settled: null, settledAt: null };
+        for (const request of pendingRequests) { request.questions = null; request.questionsUnavailable = 'temporarily_unreadable'; }
+      }
     }
     return {
       job,

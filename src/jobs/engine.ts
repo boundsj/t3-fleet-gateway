@@ -308,7 +308,7 @@ export class JobEngine {
    */
   #jobFailed(job: Job, error: unknown, event: string): void {
     if (isHostFailure(error)) throw error;
-    if (error instanceof ThreadIdentityError) this.#options.store.noteProjectConflict(job.id);
+    if (error instanceof ThreadIdentityError) { this.#options.store.noteProjectConflict(job.id); return; }
     const described = describeError(error);
     const code = error instanceof T3ToolError ? error.t3Code : described.code;
     this.#options.store.update(job.id, { lastErrorCode: code, lastErrorMessage: described.message });
@@ -628,6 +628,11 @@ export class JobEngine {
         this.#options.logger.warn('job.scratch_project_mismatch', { jobId: job.id, hostId: job.hostId });
       }
       const thread = { threadId: launched.threadId, threadTitle: job.title, lastRunId: launched.runId, threadLink: threadLinkTarget(launched.link) };
+      if (launched.projectId !== plan.projectId) {
+        store.update(job.id, thread);
+        store.noteProjectConflict(job.id);
+        return true;
+      }
       await this.#attach(job.id, thread, 'launched', null);
       return true;
     } finally {
@@ -807,12 +812,17 @@ export class JobEngine {
     // Optional metadata must never change host health or suppress normal state observation.
     const prChanges: JobChanges = {};
     let prEvents: ReturnType<typeof pullRequestEvents> = [];
+    let separatePrRead = false;
     const attempted = this.#prAttempted.get(job.id) ?? job.pullRequestsCheckedAt;
     if (prBudget.remaining > 0 && (attempted === null || clock() - attempted >= MINUTE)) {
       this.#prAttempted.set(job.id, clock());
       prBudget.remaining--;
       try {
-        const value = completeInlinePullRequests(read.thread) ?? (await client.listThreadPullRequests(threadId)).pullRequests;
+        let value = completeInlinePullRequests(read.thread);
+        if (value === undefined) {
+          separatePrRead = true;
+          value = (await client.listThreadPullRequests(threadId)).pullRequests;
+        }
         // The tracked list (bounded), or null when the answer holds nothing readable: unknown, so the last snapshot and its freshness stay.
         const prs = readPullRequests(value);
         if (prs !== null) {
@@ -822,8 +832,10 @@ export class JobEngine {
         }
       } catch { /* Missing tool, malformed output or transport error: retain the last known snapshot. */ }
     }
-    // Ancillary tools do not return project identity. Confirm it again before recording their results.
-    await projectReader(client, job.t3ProjectId).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+    // Pending requests precede the bound activity read. Only a later, separate PR read needs another confirmation.
+    if (separatePrRead) {
+      await projectReader(client, job.t3ProjectId).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+    }
     const seen = observe(job, read, questions, activity);
     // A later turn may start and finish entirely between idle polls. A repeated failed snapshot
     // is not recovery, nor is metadata activity (PRs, settlement) on the same failed run.

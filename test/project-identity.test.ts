@@ -8,8 +8,12 @@ import { MINUTE } from '../src/time.ts';
 import { startJob, startJobHarness } from './helpers/jobs.ts';
 import { tempDir } from './helpers/tmp.ts';
 
-for (const origin of ['gateway', 'standing', 'adopted'] as const) {
-  test(`a changed project refuses live reads and control for ${origin} jobs`, async (t) => {
+const actions = [
+  ['work_status', {}], ['work_messages', {}], ['work_continue', { requestId: 'resume', message: 'Synthetic follow-up' }],
+  ['work_respond', { requestId: 'synthetic-question', answers: {} }], ['work_cancel', {}], ['work_settle', { requestId: 'settle' }],
+] as const;
+for (const origin of ['gateway', 'standing', 'adopted'] as const) for (const [action, args] of actions) {
+  test(`a changed project bounds ${action} for ${origin} jobs`, async (t) => {
     const h = await startJobHarness(t, { host: { discovery: { enabled: true } } });
     const { jobs, db, config } = h.gw.services;
     changeThreadScopes(db, h.gw.clock, h.agent.clientId, 'grant', ['threads:read', 'threads:control']);
@@ -31,14 +35,13 @@ for (const origin of ['gateway', 'standing', 'adopted'] as const) {
     const thread = h.fake.threads.get(job.threadId!)!;
     thread.projectId = 'project-2';
     h.fake.calls.length = 0;
-    // Keep the caller unrestricted for this loop so every path must perform its own identity check.
-    for (const [name, args] of [
-      ['work_status', {}], ['work_messages', {}], ['work_continue', { requestId: 'resume', message: 'Synthetic follow-up' }],
-      ['work_respond', { requestId: 'synthetic-question', answers: {} }], ['work_cancel', {}], ['work_settle', { requestId: 'settle' }],
-    ] as const) {
-      db.prepare('DELETE FROM job_project_conflicts WHERE job_id = ?').run(jobId); // Each path starts with unflagged synthetic evidence.
-      assert.equal((await h.agent.callError(name, { jobId, ...args })).code, 'job_state_conflict', name);
-    }
+    // Each action starts with fresh, unflagged synthetic evidence.
+    if (action === 'work_status') {
+      const status = await h.agent.call<{ state: string; settled: boolean | null; lastError: { code: string } }>(action, { jobId, ...args });
+      assert.equal(status.state, 'failed');
+      assert.equal(status.settled, null);
+      assert.equal(status.lastError.code, 'thread_project_changed');
+    } else assert.equal((await h.agent.callError(action, { jobId, ...args })).code, 'job_state_conflict', action);
     for (const name of ['t3_thread_send', 't3_thread_interrupt', 't3_pending_request_respond', 't3_thread_organize']) {
       assert.ok(!h.fake.calls.includes(name), name);
     }
@@ -76,10 +79,12 @@ test('watcher rejects changed-project content before caching messages, questions
   h.fake.addActivity(thread.threadId, 'notification');
   await h.tickAfter(MINUTE);
   const after = jobs.store.require(jobId);
-  for (const field of ['latestMessageExcerpt', 'readPosition', 'activityPosition', 'pendingRequestIds', 'pullRequests'] as const) {
+  for (const field of ['latestMessageExcerpt', 'readPosition', 'activityPosition', 'pullRequests'] as const) {
     assert.deepEqual(after[field], before[field], field);
   }
   assert.equal(jobs.store.hasProjectConflict(jobId), true);
+  assert.equal(after.state, 'failed');
+  assert.deepEqual(after.pendingRequestIds, []);
   assert.deepEqual(db.prepare('SELECT * FROM webhook_archive').all(), archive);
   assert.deepEqual(webhooks.claim(10, 30_000), [], 'captured deliveries cannot leave after an identity conflict');
   assert.equal(webhooks.replay('synthetic', { afterCursor: '0' }).queued, 0);
@@ -194,3 +199,35 @@ test('missing upstream project identity cannot authorize new questions, messages
   assert.equal((await h.agent.callError('work_continue', { jobId, message: 'Synthetic', requestId: 'missing-metadata' })).code, 't3_invalid_response');
   assert.equal(h.fake.sends.length, 0);
 });
+
+
+for (const state of ['running', 'needs_input', 'cancel_requested'] as const) {
+  test(`a project conflict ends ${state} tracking and frees capacity without stopping T3`, async (t) => {
+    const h = await startJobHarness(t, { maxConcurrentJobs: 1 });
+    const jobId = (await startJob(h.agent, 'Synthetic first task', { requestId: 'first' })).jobId;
+    await h.tick();
+    const { jobs, db } = h.gw.services;
+    jobs.store.transition(jobId, { from: ['running'], to: state });
+    db.prepare(`UPDATE jobs SET workspace_kind = 'root', workspace_root_key = 'synthetic-root',
+      workspace_root_held_at = ?, workspace_resume_tokens = '["synthetic-resume"]' WHERE id = ?`).run(h.gw.clock(), jobId);
+    const nextId = (await startJob(h.agent, 'Synthetic second task', { requestId: 'second' })).jobId;
+    h.fake.threadForJob(jobId).projectId = 'project-2';
+    await h.tickAfter(MINUTE);
+    const failed = jobs.store.require(jobId);
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.lastErrorCode, 'thread_project_changed');
+    assert.equal(failed.workspaceRootHeldAt, null);
+    assert.deepEqual(failed.workspaceResumeTokens, []);
+    assert.equal(jobs.store.require(nextId).state, 'running');
+    assert.equal(jobs.store.slotHolders('main'), 1, 'only the second job holds a slot');
+    assert.ok(!h.fake.calls.includes('t3_thread_interrupt'));
+    const events = jobs.store.recentEvents(jobId, 100);
+    assert.equal(events.filter((event) => event.type === 'project_identity_changed').length, 1);
+    await h.tick();
+    assert.equal(jobs.store.require(nextId).state, 'running');
+    assert.equal(h.fake.launches.length, 2);
+    await h.tickAfter(MINUTE);
+    assert.deepEqual(jobs.store.recentEvents(jobId, 100), events, 'terminal tracking produces no repeating watcher errors or events');
+    assert.ok(!h.gw.logs.some((line) => line.includes('jobs.watch_failed')));
+  });
+}

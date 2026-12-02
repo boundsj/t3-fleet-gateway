@@ -38,6 +38,7 @@ export function explainRenewalError(code: string | null): string {
 
 const JOB_ERRORS: Record<string, string> = {
   t3_run_failed: 'The worker\'s run failed in T3.',
+  thread_project_changed: 'The thread changed project. Gateway tracking ended; review its workspace in T3. No stop was sent.',
   thread_missing: 'T3 no longer has the job\'s thread.',
   launch_not_confirmed: 'The launch could not be confirmed in T3 within the reconciliation window; nothing was relaunched.',
   launch_not_started: 'T3 created the thread but no run ever started on it.',
@@ -93,11 +94,13 @@ export const EVENT_REASONS: Record<string, string> = {
   interrupt_requested: 'interrupt requested',
   host_unreachable: 'host unreachable during launch; queued again',
   launch_outcome_unknown: 'launch outcome unknown; reconciling',
+  thread_project_changed: 'tracking ended after a project change',
   thread_missing: 'thread no longer in T3',
 };
 
 const EVENT_TYPES: Record<string, string> = {
   created: 'Created',
+  project_identity_changed: 'Project identity changed',
   job_recovered: 'Worker recovered',
   followup_sent: 'Follow-up delivered',
   input_answered: 'Question answered',

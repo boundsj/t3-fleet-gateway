@@ -922,8 +922,15 @@ test('migration 26 preserves a populated version 25 ledger and starts with no pr
   assert.deepEqual(['jobs', 'job_events'].map((table) => db.prepare(`SELECT * FROM ${table}`).all()), before);
   assert.deepEqual(db.prepare('SELECT * FROM job_project_conflicts').all(), []);
   const store = new JobStore(db, () => 100, silentLogger);
+  db.exec(`CREATE TRIGGER synthetic_event_failure BEFORE INSERT ON job_events BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;`);
+  assert.throws(() => store.noteProjectConflict('history001'), /synthetic failure/);
+  assert.equal(store.hasProjectConflict('history001'), false, 'the marker rolls back with the transition and event');
+  assert.equal(store.require('history001').state, 'idle');
+  db.exec('DROP TRIGGER synthetic_event_failure');
   store.noteProjectConflict('history001');
   store.noteProjectConflict('history001');
+  assert.equal(store.require('history001').state, 'failed');
+  assert.equal(store.recentEvents('history001', 100).filter((event) => event.type === 'project_identity_changed').length, 1);
   assert.equal(new JobStore(db, () => 200, silentLogger).hasProjectConflict('history001'), true);
   assert.equal(db.prepare('SELECT observed_at FROM job_project_conflicts').get()!.observed_at, 100);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
