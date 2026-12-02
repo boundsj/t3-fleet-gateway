@@ -947,6 +947,15 @@ export class JobStore {
     transaction(this.#db, () => this.#settleResume(id, token, true));
   }
 
+  /** Persist acknowledgement before verification. Only our ownership bookkeeping may refresh the answer's source snapshot. */
+  acknowledgeResume(expected: Job, token: string): Job {
+    return transaction(this.#db, () => {
+      const unchanged = JSON.stringify(this.require(expected.id)) === JSON.stringify(expected);
+      this.#settleResume(expected.id, token);
+      return unchanged ? this.require(expected.id) : expected;
+    });
+  }
+
   #settleResume(id: string, token: string, success = true): void {
     const job = this.get(id);
     if (!job || !job.workspaceResumeTokens.includes(token)) return;

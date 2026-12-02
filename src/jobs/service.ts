@@ -1394,6 +1394,8 @@ export class JobService {
           `${described.message}. The message may or may not have reached T3: call work_continue again with the same requestId; T3 deduplicates it.`,
         );
       }
+      // T3 acknowledged delivery. Preserve ownership even if subsequent local completion cannot be recorded.
+      if (attempt.kind === 'held') this.store.settleResume(job.id, attempt.token);
       this.store.recordSend(job.id, sent, caller.clientId, input.requestId, attempt.kind === 'held' ? attempt.token : undefined);
       return { job: this.store.require(job.id), delivery: sent.delivery, replayed: false };
     } finally { endResume?.(); this.wake(); }
@@ -1425,7 +1427,7 @@ export class JobService {
     const attempt = job.state === 'idle' ? this.store.reserveRoot(job.id, `respond:${input.requestId}`) : ({ kind: 'not_needed' } as const);
     if (attempt.kind === 'busy') throw rootBusy(job);
     const endResume = this.store.beginMonitoringResume(job.id);
-    const expected = this.store.require(job.id);
+    let expected = this.store.require(job.id);
     try {
       try {
         await client.respondToPendingRequest(threadId, input.requestId, input.answers);
@@ -1435,7 +1437,9 @@ export class JobService {
         }
         throw error;
       }
-      // The answer response has no project field. Reconfirm before recording any completion.
+      // Acknowledgement owns the folder independently of identity-dependent question and lifecycle completion.
+      if (attempt.kind === 'held') expected = this.store.acknowledgeResume(expected, attempt.token);
+      // The answer response has no project field. Reconfirm before recording question or lifecycle completion.
       try {
         await this.#identityReader(job).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
       } catch (error) {

@@ -526,10 +526,26 @@ for (const failure of ['transport', 'malformed_read'] as const) {
     assert.equal(h.fake.responses.length, 1);
     assert.equal(thread.questions.has(requestId), false);
     assert.equal(jobs.store.require(jobId).state, 'idle', 'unconfirmed identity does not promote state');
-    assert.equal(jobs.store.require(jobId).workspaceResumeTokens.length, 1, 'the hold remains conservatively subject to its existing grace rule');
+    assert.equal(jobs.store.require(jobId).workspaceResumeObservationPending, true, 'acknowledgement owns the hold before verification');
+    assert.deepEqual(jobs.store.require(jobId).workspaceResumeTokens, []);
+    assert.equal(jobs.store.releaseStaleHolds('main', h.gw.clock() + 20 * MINUTE, 10 * MINUTE), 0);
+    assert.notEqual(jobs.store.require(jobId).workspaceRootHeldAt, null);
     assert.deepEqual(jobs.store.recentEvents(jobId, 100), events);
+    const later = jobs.store.reserveRoot(jobId, 'synthetic-later-attempt');
+    if (later.kind !== 'held') throw Error('No later reservation');
+    jobs.store.abandonResume(jobId, later.token);
+    await h.tickAfter(20 * MINUTE);
+    assert.equal(jobs.store.require(jobId).workspaceResumeObservationPending, true);
+    assert.notEqual(jobs.store.require(jobId).workspaceRootHeldAt, null, 'unavailable verification cannot expire accepted ownership');
     h.fake.persistentStatus.delete('t3_thread_read');
     h.fake.brokenReads.delete(thread.threadId);
+    await h.tickAfter(2 * MINUTE);
+    assert.equal(jobs.store.require(jobId).state, 'running');
+    assert.equal(jobs.store.require(jobId).workspaceResumeObservationPending, false, 'guarded observation transfers ownership to state');
+    assert.notEqual(jobs.store.require(jobId).workspaceRootHeldAt, null);
+    h.fake.finishTurn(thread.threadId, 'Synthetic completion');
+    await h.tick();
+    assert.equal(jobs.store.require(jobId).workspaceRootHeldAt, null);
   });
 }
 

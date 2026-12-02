@@ -855,6 +855,45 @@ describe('resume ownership of a held folder', () => {
     });
   }
 
+  for (const completionFailure of [false, true]) {
+    test(`a continuation acknowledgement owns the root hold before completion with reads unavailable (completion failure: ${completionFailure})`, async (t) => {
+      const h = await probed(t, { maxConcurrentJobs: 4 });
+      const a = await idleRoot(h);
+      const q = await waitingJob(h);
+      const thread = h.fake.threadForJob(a.jobId);
+      h.fake.holdResponses.add('t3_thread_send');
+      const sending = call(h, 'work_continue', { jobId: a.jobId, message: 'Synthetic follow-up', requestId: 'acknowledged-continuation' });
+      await h.fake.whenHeld('t3_thread_send');
+      h.fake.persistentStatus.set('t3_thread_read', 503);
+      if (completionFailure) h.gw.services.db.exec(`CREATE TRIGGER synthetic_completion_failure BEFORE INSERT ON job_events
+        WHEN NEW.type = 'state_changed' AND NEW.from_state = 'idle' AND NEW.to_state = 'running'
+        BEGIN SELECT RAISE(ABORT, 'synthetic completion failure'); END;`);
+      h.fake.holdResponses.delete('t3_thread_send');
+      h.fake.releaseHeld();
+      assert.equal((await sending).isError === true, completionFailure);
+      if (completionFailure) h.gw.services.db.exec('DROP TRIGGER synthetic_completion_failure');
+      const acknowledged = store(h).require(a.jobId);
+      assert.equal(h.fake.sends.length, 1);
+      assert.deepEqual(acknowledged.workspaceResumeTokens, []);
+      assert.equal(acknowledged.state, completionFailure ? 'idle' : 'running');
+      assert.equal(acknowledged.workspaceResumeObservationPending, completionFailure);
+      assert.notEqual(acknowledged.workspaceRootHeldAt, null);
+      const later = store(h).reserveRoot(a.jobId, 'later-refused-attempt');
+      if (later.kind === 'held') store(h).abandonResume(a.jobId, later.token);
+      await h.tickAfter(20 * MINUTE);
+      assert.notEqual(holder(h, a.jobId), null, 'stale-attempt cleanup cannot release acknowledged work');
+      assert.equal(store(h).require(q.jobId).state, 'queued');
+      h.fake.persistentStatus.delete('t3_thread_read');
+      await h.tickAfter(2 * MINUTE);
+      assert.equal(store(h).require(a.jobId).state, 'running');
+      assert.equal(store(h).require(a.jobId).workspaceResumeObservationPending, false);
+      h.fake.finishTurn(thread.threadId, 'Synthetic completion');
+      await h.tick();
+      await h.tick();
+      assert.equal(store(h).require(q.jobId).state, 'running');
+    });
+  }
+
   test('terminal state does not discard a pending attempt, and its definite settlement releases the folder', async (t) => {
     const h = await probed(t, { maxConcurrentJobs: 4 });
     const a = await idleRoot(h);
