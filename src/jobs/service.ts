@@ -1435,7 +1435,14 @@ export class JobService {
         throw error;
       }
       // The answer response has no project field. Reconfirm before recording any completion.
-      await this.#identityReader(job).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      try {
+        await this.#identityReader(job).readThread({ threadId, view: 'messages', limit: 1, runLimit: 1, maxCharsPerItem: 1 });
+      } catch (error) {
+        if (error instanceof ThreadIdentityError) throw error;
+        throw new GatewayError(describeError(error).code,
+          'T3 accepted the answer; it was delivered. Its current project identity could not be confirmed afterward, ' +
+          'so local completion is unconfirmed. Do not send the answer again. Read work_status or review the thread in T3.', { cause: error });
+      }
       return this.store.recordAnswer(expected, input.requestId, pending, attempt.kind === 'held' ? attempt.token : undefined);
     } finally { endResume(); this.wake(); }
   }
@@ -1475,7 +1482,8 @@ export class JobService {
       });
       status = result.status;
     } catch (error) {
-      if (!(error instanceof T3TransportError)) throw error;
+      if (error instanceof T3ToolError || error instanceof ThreadIdentityError ||
+          (error instanceof GatewayError && error.code === 'job_state_conflict')) throw error;
       this.#logger.warn('jobs.interrupt_deferred', { jobId: job.id, errorCode: describeError(error).code });
       const requested = this.store.transition(job.id, request) ?? this.store.require(job.id);
       return { job: requested, outcome: requested.state === 'cancel_requested' ? 'cancel_requested' : 'already_finished', delivered: false };

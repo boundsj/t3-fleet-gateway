@@ -477,3 +477,58 @@ test('an answer retains other verified pending requests before the watcher has r
   await h.agent.call('work_respond', { jobId, requestId: answeredId, answers: {} });
   assert.deepEqual(h.gw.services.jobs.store.require(jobId).pendingRequestIds, [retainedId]);
 });
+
+for (const failure of ['unenrolled', 'malformed_read'] as const) {
+  test(`cancel retains deferred delivery for an unrelated ${failure} host failure`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const threadId = h.fake.threadForJob(jobId).threadId;
+    if (failure === 'unenrolled') h.gw.services.db.prepare('DELETE FROM host_credentials WHERE host_id = ?').run('main');
+    else h.fake.brokenReads.add(threadId);
+    const result = await h.agent.call<{ outcome: string; delivered: boolean }>('work_cancel', { jobId });
+    assert.equal(result.outcome, 'cancel_requested');
+    assert.equal(result.delivered, false);
+    assert.equal(h.gw.services.jobs.store.require(jobId).state, 'cancel_requested');
+    assert.equal(h.gw.services.jobs.store.hasProjectConflict(jobId), false);
+    assert.ok(!h.fake.calls.includes('t3_thread_interrupt'));
+    if (failure === 'unenrolled') await h.gw.services.registry.enroll('main');
+    else h.fake.brokenReads.delete(threadId);
+    await h.tick();
+    await h.tick();
+    assert.equal(h.gw.services.jobs.store.require(jobId).state, 'cancelled');
+  });
+}
+
+for (const failure of ['transport', 'malformed_read'] as const) {
+  test(`a delivered answer is explicit when its following identity read has a ${failure} failure`, async (t) => {
+    const h = await startJobHarness(t);
+    const jobId = (await startJob(h.agent)).jobId;
+    await h.tick();
+    const thread = h.fake.threadForJob(jobId);
+    const requestId = h.fake.askQuestion(thread.threadId, [{ id: 'q', header: 'Synthetic', question: 'Synthetic question', options: [] }]);
+    await h.tick();
+    const { jobs, db } = h.gw.services;
+    jobs.store.transition(jobId, { from: ['needs_input'], to: 'idle' });
+    db.prepare("UPDATE jobs SET workspace_kind = 'root', workspace_root_key = 'synthetic-root' WHERE id = ?").run(jobId);
+    const events = jobs.store.recentEvents(jobId, 100);
+    h.fake.holdResponses.add('t3_pending_request_respond');
+    const answer = h.agent.callError('work_respond', { jobId, requestId, answers: {} });
+    await h.fake.whenHeld('t3_pending_request_respond');
+    if (failure === 'transport') h.fake.persistentStatus.set('t3_thread_read', 503);
+    else h.fake.brokenReads.add(thread.threadId);
+    h.fake.holdResponses.delete('t3_pending_request_respond');
+    h.fake.releaseHeld();
+    const result = await answer;
+    assert.equal(result.code, failure === 'transport' ? 't3_response_lost' : 't3_invalid_response');
+    assert.match(result.text, /T3 accepted the answer; it was delivered/);
+    assert.match(result.text, /Do not send the answer again/);
+    assert.equal(h.fake.responses.length, 1);
+    assert.equal(thread.questions.has(requestId), false);
+    assert.equal(jobs.store.require(jobId).state, 'idle', 'unconfirmed identity does not promote state');
+    assert.equal(jobs.store.require(jobId).workspaceResumeTokens.length, 1, 'the hold remains conservatively subject to its existing grace rule');
+    assert.deepEqual(jobs.store.recentEvents(jobId, 100), events);
+    h.fake.persistentStatus.delete('t3_thread_read');
+    h.fake.brokenReads.delete(thread.threadId);
+  });
+}
