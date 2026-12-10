@@ -1,10 +1,10 @@
 /**
- * The oldest supported releases with the November 2026 HTTP/2, TLS, llhttp and undici security fixes.
+ * The oldest supported releases with the December 2026 security fixes.
  * They also retain Node's block of the compromised eMudhra/emSign intermediate keys
  * (CVE-2026-111943, nodejs/node#66871). The gateway relies on Node for these protections.
  * Keep in step with `engines` in package.json, the CI matrix and deploy/launchd/install.sh.
  */
-export const MIN_NODE_VERSIONS = ['24.22.3', '26.13.1'] as const;
+export const MIN_NODE_VERSIONS = ['24.24.0', '26.15.0'] as const;
 
 type Version = [major: number, minor: number, patch: number];
 
@@ -31,6 +31,6 @@ export function isSupportedNode(version: string): boolean {
 /** The launcher's refusal text, or undefined when the runtime is supported. */
 export function nodeVersionProblem(version: string): string | undefined {
   if (isSupportedNode(version)) return undefined;
-  return `Node.js ${version} is not supported: use 24.22.3 or a later 24.x, or 26.13.1 or newer. `
+  return `Node.js ${version} is not supported: use 24.24.0 or a later 24.x, or 26.15.0 or newer. `
     + 'Older releases lack required security fixes (see docs/security.md).';
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Security
+
+- Require Node **24.24.0 or a later 24.x, or 26.15.0 or newer** for the [December 9, 2026 security releases](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases). The package engines, launcher, installer and exact CI pins use these minimums; older releases are refused. Upgrade Node before updating the gateway. Node 22 remains unsupported.
+
 ### Changed
 
 - **Webhook auth rejections are not retried.** An HTTP 401 or 403 from a receiver now dead-letters that delivery at once (attempt outcome `auth_rejected`) instead of retrying for an hour, and flags the connection: **Key rejected** on the dashboard card, a `doctor` warning and `authRejectedAt`/`authRejectedStatus` in connection health. Later events follow the usual delivery rules; a successful delivery or a replaced key clears the flag. **Migration 25, forward only:** two nullable `webhook_health` columns; older builds refuse the upgraded ledger.
