@@ -102,6 +102,8 @@ export interface DashboardOptions {
   owner?: { store: OwnerStore; approvals: BrowserApprovals; origin: string };
   /** Listen on this port instead of `dashboard.listen.port`; 0 lets the OS pick one (tests and the demo). */
   port?: number;
+  /** Comma-separated Tailscale-User-Login allowlist; defaults to T3FG_TAILSCALE_ALLOWED_LOGINS. */
+  tailscaleAllowedLogins?: string;
 }
 
 export interface RunningDashboard extends RunningServer {
@@ -118,6 +120,12 @@ export function dashboardHandler(
   const repairs = new Map<string, { host: string; until: number; done?: boolean; result?: Promise<boolean> }>();
   const base = dashboard.basePath === '/' ? '' : dashboard.basePath;
   const allowedHosts = new Set(dashboard.allowedHosts.map((host) => host.toLowerCase()));
+  const tailscaleAllowlist = new Set(
+    String(options.tailscaleAllowedLogins ?? process.env.T3FG_TAILSCALE_ALLOWED_LOGINS ?? '')
+      .split(',')
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean),
+  );
   const isAllowedHost = (host: string | undefined): boolean => {
     if (!host) return false;
     const value = host.toLowerCase();
@@ -308,6 +316,20 @@ export function dashboardHandler(
     if (req.headers[FUNNEL_HEADER] !== undefined) {
       refuse(res, 403, 'funnel', 'The dashboard is not served to the public internet.');
       return;
+    }
+    if (tailscaleAllowlist.size > 0) {
+      const login = String(req.headers['tailscale-user-login'] ?? '').trim().toLowerCase();
+      if (login && !tailscaleAllowlist.has(login)) {
+        refuse(res, 403, 'tailscale_identity', 'This Tailscale user is not allowed to open the dashboard.');
+        return;
+      }
+      if (!login) {
+        const remote = String(req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+        if (remote !== '127.0.0.1' && remote !== '::1') {
+          refuse(res, 403, 'tailscale_identity', 'Requests must carry an allowed Tailscale identity.');
+          return;
+        }
+      }
     }
     if (!isAllowedHost(req.headers.host)) {
       // 421 Misdirected Request: this listener does not serve that host name.
